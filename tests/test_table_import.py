@@ -955,3 +955,187 @@ def test_issue_108_table_import_ignores_stale_ua_by_default_and_supports_opt_in(
     with db.session() as conn:
         p_keep = conn.execute("SELECT chromium_user_agent FROM profiles WHERE id=?", (p_keep_id,)).fetchone()
     assert p_keep["chromium_user_agent"] == stale_ua
+
+
+_REPORT_URL = "https://one.example/report?fields=name,price"
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param(
+            {"startup_urls": f"one.example{sep}two.example"},
+            ["https://one.example", "https://two.example"],
+            id=f"bare-hosts-{label}",
+        )
+        for label, sep in (("comma", ","), ("comma-space", ", "), ("semicolon", ";"), ("pipe", "|"))
+    ] + [
+        pytest.param({key: [_REPORT_URL]}, [_REPORT_URL], id=key)
+        for key in ("open_tabs", "ext_open_urls", "启动网址")
+    ] + [
+        pytest.param(
+            {"startup_urls": [_REPORT_URL], **{f"metadata{i}": i for i in range(table_import.MAX_COLS)}},
+            [_REPORT_URL],
+            id="early-url-in-wide-record",
+        ),
+        pytest.param(
+            {"open_tabs": [_REPORT_URL], "extraUrl": "https://two.example/matrix;v=2"},
+            [_REPORT_URL, "https://two.example/matrix;v=2"],
+            id="merge-aliases",
+        ),
+        pytest.param(
+            {"startup_urls": "one.example, two.example/matrix;v=2?fields=name,price"},
+            ["https://one.example", "https://two.example/matrix;v=2?fields=name,price"],
+            id="legacy-list-with-url-punctuation",
+        ),
+    ],
+)
+def test_json_startup_urls_preview_and_commit(api, fields, expected):
+    payload = {"pasted_text": json.dumps([{"name": "import", **fields}], ensure_ascii=False)}
+    preview = api.post("/api/v1/import/table/preview", json=payload).raise_for_status().json()["data"]
+    assert preview["summary"]["error_rows"] == 0
+    assert preview["rows"][0]["startup_urls"] == expected
+
+    result = api.post(
+        "/api/v1/import/table/commit", json={**payload, "mapping": preview["mapping"]}
+    ).raise_for_status().json()["data"]
+    assert result["created"] == 1 and result["failed_count"] == 0
+    pid = result["created_profiles"][0]["id"]
+    saved = api.get(f"/api/v1/profiles/{pid}").raise_for_status().json()["data"]
+    assert saved["startup_page"] == "custom"
+    assert saved["startup_urls"] == expected
+
+
+def test_preserve_url_boundaries_across_json_csv_and_xlsx_round_trips(api):
+    single_comma_url = "https://example.org/report?fields=name,price"
+    semi_comma_url = "https://example.org/matrix;v=2?sort=asc,id"
+    extra_comma_url = "https://shop.example.org/list?cols=id,sku"
+    expected_multi = [single_comma_url, semi_comma_url, extra_comma_url]
+
+    json_records = [
+        {"name": "rt-single", "startup_urls": [single_comma_url]},
+        {
+            "name": "rt-multi",
+            "domain_name": "example.org",
+            "extraUrl": extra_comma_url,
+            "browserFingerPrint": {"openTabs": [single_comma_url, semi_comma_url]},
+        },
+        {"name": "rt-empty", "startup_urls": []},
+    ]
+    pasted_json = json.dumps(json_records, ensure_ascii=False)
+
+    # 1. JSON preview + commit preserves comma/semicolon URL boundaries, order, multi-source merge, and empty list
+    prev_json = api.post("/api/v1/import/table/preview", json={"pasted_text": pasted_json}).raise_for_status().json()["data"]
+    assert prev_json["summary"]["error_rows"] == 0
+    assert prev_json["rows"][0]["startup_urls"] == [single_comma_url]
+    assert prev_json["rows"][1]["startup_urls"] == expected_multi
+    assert prev_json["rows"][2]["startup_urls"] == []
+
+    committed_json = api.post(
+        "/api/v1/import/table/commit",
+        json={"pasted_text": pasted_json, "mapping": prev_json["mapping"]},
+    ).raise_for_status().json()["data"]
+    assert committed_json["created"] == 3 and committed_json["failed_count"] == 0
+    created_ids = [p["id"] for p in committed_json["created_profiles"]]
+
+    by_name = {
+        api.get(f"/api/v1/profiles/{pid}").raise_for_status().json()["data"]["name"]: api.get(
+            f"/api/v1/profiles/{pid}"
+        ).raise_for_status().json()["data"]
+        for pid in created_ids
+    }
+    assert (by_name["rt-single"]["startup_page"], by_name["rt-single"]["startup_urls"]) == ("custom", [single_comma_url])
+    assert (by_name["rt-multi"]["startup_page"], by_name["rt-multi"]["startup_urls"]) == ("custom", expected_multi)
+    assert (by_name["rt-empty"]["startup_page"], by_name["rt-empty"]["startup_urls"]) == ("default", [])
+
+    # 2. CSV & XLSX table export -> preview -> commit round trips keep exact URL counts and ordering
+    ids_param = ",".join(created_ids)
+    csv_export = api.get(f"/api/v1/export/table?format=csv&ids={ids_param}").raise_for_status().content
+    xlsx_export = api.get(f"/api/v1/export/table?format=xlsx&ids={ids_param}").raise_for_status().content
+
+    for fmt, filename, content, mime in (
+        ("csv", "roundtrip.csv", csv_export, "text/csv"),
+        ("xlsx", "roundtrip.xlsx", xlsx_export, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ):
+        prev_rt = api.post(
+            "/api/v1/import/table/preview",
+            files={"file": (filename, content, mime)},
+        ).raise_for_status().json()["data"]
+        assert prev_rt["summary"]["error_rows"] == 0, (fmt, prev_rt)
+        prev_by_name = {r["name"]: r["startup_urls"] for r in prev_rt["rows"]}
+        assert prev_by_name["rt-single"] == [single_comma_url], fmt
+        assert prev_by_name["rt-multi"] == expected_multi, fmt
+        assert prev_by_name["rt-empty"] == [], fmt
+
+        # Clear existing profiles before committing the exported table so names stay identical
+        for existing in api.get("/api/v1/profiles").raise_for_status().json()["data"]["items"]:
+            api.delete(f"/api/v1/profiles/{existing['id']}?delete_data=true").raise_for_status()
+
+        commit_rt = api.post(
+            "/api/v1/import/table/commit",
+            files={"file": (filename, content, mime)},
+        ).raise_for_status().json()["data"]
+        assert commit_rt["created"] == 3 and commit_rt["failed_count"] == 0, (fmt, commit_rt)
+        rt_by_name = {
+            p["name"]: p["startup_urls"]
+            for p in api.get("/api/v1/profiles").raise_for_status().json()["data"]["items"]
+        }
+        assert rt_by_name["rt-single"] == [single_comma_url], fmt
+        assert rt_by_name["rt-multi"] == expected_multi, fmt
+        assert rt_by_name["rt-empty"] == [], fmt
+
+    # 3. Blank JSON array items, legacy plain-text multi-URL formats, and plain CSV comma/semicolon URLs all work
+    legacy_csv = (
+        "name,startup_urls\n"
+        "legacy-plain,\"https://a.example/one, https://b.example/two;https://c.example/three\"\n"
+        "blank-json-list,\"[\"\"\"\", \"\"   \"\"]\"\n"
+        f"plain-csv-comma,\"{single_comma_url}\"\n"
+        f"plain-csv-semi,\"{semi_comma_url}, {extra_comma_url}\"\n"
+        "double-comma,\"https://a.example/p,,https://b.example/q\"\n"
+    )
+    prev_leg = api.post("/api/v1/import/table/preview", json={"pasted_text": legacy_csv}).raise_for_status().json()["data"]
+    assert prev_leg["summary"]["error_rows"] == 0
+    assert prev_leg["rows"][0]["startup_urls"] == [
+        "https://a.example/one",
+        "https://b.example/two",
+        "https://c.example/three",
+    ]
+    assert prev_leg["rows"][1]["startup_urls"] == []
+    assert prev_leg["rows"][2]["startup_urls"] == [single_comma_url]
+    assert prev_leg["rows"][3]["startup_urls"] == [semi_comma_url, extra_comma_url]
+    assert prev_leg["rows"][4]["startup_urls"] == ["https://a.example/p", "https://b.example/q"]
+
+    # 4. Ordinary URLs without delimiters export as clean human-readable text (not JSON arrays)
+    p_plain = api.post(
+        "/api/v1/profiles",
+        json={"name": "plain-export", "startup_page": "custom", "startup_urls": ["https://www.tiktok.com/"]},
+    ).raise_for_status().json()["data"]
+    p_plain2 = api.post(
+        "/api/v1/profiles",
+        json={"name": "plain-export-multi", "startup_page": "custom", "startup_urls": ["https://a.example", "https://b.example"]},
+    ).raise_for_status().json()["data"]
+    plain_xlsx = api.get(f"/api/v1/export/table?format=xlsx&ids={p_plain['id']},{p_plain2['id']}").raise_for_status().content
+    exported_by_name = {row[0]: row[10] for row in table_import.read_xlsx_bytes(plain_xlsx)[1:]}
+    assert exported_by_name["plain-export"] == "https://www.tiktok.com/"
+    assert exported_by_name["plain-export-multi"] == "https://a.example, https://b.example"
+
+    # 5. Source detection & www. domain_name dedup remain intact when JSON URL aliases are folded
+    zh_moltskin = json.dumps([{"窗口名称": "M1", "所属模块": "社媒运营", "起始页网址": [single_comma_url]}], ensure_ascii=False)
+    prev_zh = api.post("/api/v1/import/table/preview", json={"pasted_text": zh_moltskin}).raise_for_status().json()["data"]
+    assert prev_zh["detected_source"]["id"] == "moltskin"
+    assert prev_zh["rows"][0]["startup_urls"] == [single_comma_url]
+
+    bit_alias = json.dumps(
+        [{"name": "Bit-Alias", "workbenchUrl": single_comma_url, "extOpenUrls": [extra_comma_url], "proxyType": "socks5", "host": "1.2.3.4", "port": 1080}],
+        ensure_ascii=False,
+    )
+    prev_bit = api.post("/api/v1/import/table/preview", json={"pasted_text": bit_alias}).raise_for_status().json()["data"]
+    assert prev_bit["detected_source"]["id"] == "bitbrowser"
+    assert prev_bit["rows"][0]["startup_urls"] == [single_comma_url, extra_comma_url]
+
+    ads_www = json.dumps(
+        [{"name": "Ads-WWW", "domain_name": "tiktok.com", "open_urls": ["https://www.tiktok.com/"]}],
+        ensure_ascii=False,
+    )
+    prev_ads = api.post("/api/v1/import/table/preview", json={"pasted_text": ads_www}).raise_for_status().json()["data"]
+    assert prev_ads["rows"][0]["startup_urls"] == ["https://www.tiktok.com/"]

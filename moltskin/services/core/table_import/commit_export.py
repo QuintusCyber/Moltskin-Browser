@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import uuid
@@ -37,6 +38,8 @@ from .source_parsers import (
     sanitize_mapping,
 )
 from .spreadsheet_io import build_csv_bytes, build_xlsx_bytes
+
+_NEEDS_JSON_URL_EXPORT_RE = re.compile(r"[\s,，;；|]")
 
 
 def _can_auto_webrtc_proxy() -> bool:
@@ -840,8 +843,18 @@ def export_profiles_table(
                 totp_val = "已配置"
 
         try:
-            urls_list = json.loads(r["startup_urls"] or "[]")
-            urls_str = ", ".join(str(u) for u in urls_list if u)
+            raw_urls = json.loads(r["startup_urls"] or "[]")
+            clean_urls = (
+                [str(u).strip() for u in raw_urls if u is not None and str(u).strip()]
+                if isinstance(raw_urls, list)
+                else []
+            )
+            if not clean_urls:
+                urls_str = ""
+            elif any(_NEEDS_JSON_URL_EXPORT_RE.search(u) or u.startswith("[") for u in clean_urls):
+                urls_str = json.dumps(clean_urls, ensure_ascii=False)
+            else:
+                urls_str = ", ".join(clean_urls)
         except (TypeError, ValueError):
             urls_str = ""
         try:

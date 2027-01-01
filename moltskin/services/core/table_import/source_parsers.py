@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import urlparse
 
 from .. import email_oauth
 from .schema import (
@@ -49,11 +51,82 @@ _SOURCE_LABELS: dict[str, str] = {
     "generic": "通用表格",
 }
 
+_URL_SCALAR_SPLIT_RE = re.compile(r"[\s，；|]+|[,;]+(?=\s|https?://)", re.I)
+_URL_HOSTS_RE = re.compile(r"(?:https?://)?[^/?#]*", re.I)
+_URL_JSON_KEYS = frozenset(_normalize_header_token(key) for key in _HEADER_ALIASES["startup_urls"])
+
+
+def _url_host_key(raw: str) -> str:
+    candidate = raw if "://" in raw else f"https://{raw}"
+    try:
+        host = (urlparse(candidate).netloc or "").lower()
+    except ValueError:
+        return ""
+    return host.removeprefix("www.")
+
+
+def split_startup_url_scalar(text: str) -> list[str]:
+    """Split a plain-text startup URL list while preserving commas/semicolons in path/query/fragment."""
+    items: list[str] = []
+    for part in _URL_SCALAR_SPLIT_RE.split(text):
+        part = part.strip()
+        if not part:
+            continue
+        # Legacy lists may omit schemes and spaces ("a.example;b.example").
+        # Keep commas and semicolons inside the last URL's path, query or fragment.
+        prefix = _URL_HOSTS_RE.match(part)[0]
+        hosts = re.split(r"[,;]+", prefix)
+        hosts[-1] += part[len(prefix):]
+        for item in hosts:
+            cleaned = item.strip()
+            if cleaned:
+                items.append(cleaned)
+    return items
+
+
+def _extend_json_url_items(target: list[str], raw_val: Any) -> None:
+    def _push(token: Any) -> None:
+        s = str(token or "").strip()
+        if not s or s.lower() in ("[]", "none", "null", "无", "-", "about:blank"):
+            return
+        if s not in target:
+            target.append(s)
+
+    if isinstance(raw_val, list):
+        for item in raw_val:
+            _push(item)
+        return
+    if not isinstance(raw_val, str):
+        return
+    text = raw_val.strip()
+    if not text or text.lower() in ("[]", "none", "null", "无", "-"):
+        return
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    _push(item)
+                return
+        except ValueError:
+            pass
+    for item in split_startup_url_scalar(text):
+        _push(item)
+
 
 def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], str]:
     """Flatten a BitBrowser / AdsPower / Moltskin JSON profile dict into flat string columns."""
     flat: dict[str, str] = {}
     hint = ""
+    url_items: list[str] = []
+    domain_items: list[str] = []
+
+    def _put_urls(value: Any, *, domain: bool = False) -> None:
+        target = domain_items if domain else url_items
+        _extend_json_url_items(target, value)
+        if target:
+            # Reserve the first URL column before parse_json_table applies MAX_COLS.
+            flat.setdefault("open_urls", "")
 
     def _put(key: str, val: Any, *, overwrite: bool = False) -> None:
         if val is None:
@@ -80,7 +153,7 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
         if text:
             flat[key] = text
 
-    # Detect platform signatures inside raw JSON dict
+    # Detect platform signatures inside raw JSON dict before URL aliases are normalized
     keys_lower = {str(k).lower() for k in rec.keys()}
     if "browserfingerprint" in keys_lower or "fasecretkey" in keys_lower or "proxymethod" in keys_lower:
         hint = "bitbrowser"
@@ -88,6 +161,10 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
         hint = "adspower"
     elif "chromium_user_agent" in keys_lower or "startup_urls" in keys_lower:
         hint = "moltskin"
+    else:
+        detected_id = detect_import_source([str(k).strip() for k in rec.keys() if str(k).strip()])["id"]
+        if detected_id != "generic":
+            hint = detected_id
 
     # Extract nested sub-objects first so explicit top-level values still take precedence if set
     bfp = rec.get("browserFingerPrint") or rec.get("browserFingerprint")
@@ -96,7 +173,7 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
         _put("os", bfp.get("ostype") or bfp.get("os"))
         _put("userAgent", bfp.get("userAgent"))
         if isinstance(bfp.get("openTabs"), list):
-            _put("open_urls", bfp.get("openTabs"))
+            _put_urls(bfp["openTabs"])
 
     upc = rec.get("user_proxy_config")
     if isinstance(upc, dict):
@@ -138,13 +215,9 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
             else:
                 _put("cookies", raw_v, overwrite=True)
             continue
-        if kl in ("extraurl", "open_urls", "openurls", "startup_urls", "startupurls", "url", "domain_name"):
-            if isinstance(raw_v, list):
-                _put("open_urls", raw_v, overwrite=True)
-            elif raw_v:
-                prev = flat.get("open_urls", "")
-                val_s = str(raw_v).strip()
-                flat["open_urls"] = f"{prev}, {val_s}" if (prev and val_s not in prev) else val_s
+        token = _normalize_header_token(k)
+        if token in _URL_JSON_KEYS:
+            _put_urls(raw_v, domain=token == "domainname")
             continue
         if kl == "proxytype" and raw_v:
             _put("proxy_protocol", raw_v, overwrite=True)
@@ -153,6 +226,18 @@ def _flatten_json_profile_record(rec: dict[str, Any]) -> tuple[dict[str, str], s
             _put("proxy_protocol", raw_v, overwrite=False)
             continue
         _put(k, raw_v, overwrite=True)
+
+    merged_urls = list(url_items)
+    if domain_items:
+        covered_hosts = {_url_host_key(u) for u in merged_urls if _url_host_key(u)}
+        for dom in domain_items:
+            dom_host = _url_host_key(dom)
+            if dom not in merged_urls and (not dom_host or dom_host not in covered_hosts):
+                merged_urls.append(dom)
+                if dom_host:
+                    covered_hosts.add(dom_host)
+    if merged_urls:
+        flat["open_urls"] = json.dumps(merged_urls, ensure_ascii=False)
 
     # Preserve BitBrowser native profile ID as external_id for idempotent re-imports
     if hint == "bitbrowser" and rec.get("id") and not any(

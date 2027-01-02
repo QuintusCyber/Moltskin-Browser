@@ -216,7 +216,12 @@ def _record_sync_error(profile_id: str, message: str, *, needs_review: bool = Fa
                 """
                 INSERT INTO profile_sync_state(profile_id, remote_rev, origin_os, last_error, needs_review)
                 VALUES (?, 0, ?, ?, ?)
-                ON CONFLICT(profile_id) DO UPDATE SET last_error=excluded.last_error,
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    last_error=CASE
+                        WHEN profile_sync_state.needs_review=1 AND excluded.needs_review=0 AND profile_sync_state.last_error!=''
+                        THEN profile_sync_state.last_error
+                        ELSE excluded.last_error
+                    END,
                     needs_review=MAX(needs_review, excluded.needs_review)
                 """,
                 (profile_id, host_platform.family, (message or "")[:400], int(needs_review)),

@@ -343,8 +343,12 @@ def manager_pid(profile: Path, port: int, saved_port: Path) -> str | None:
             raise RuntimeError("The manager profile is in use by another browser.")
         return str(pid)
     host, _, pid = os.readlink(profile / "SingletonLock").rpartition("-")
-    if host != socket.gethostname() or not pid.isascii() or not pid.isdigit():
+    if not pid.isascii() or not pid.isdigit():
         raise RuntimeError("The manager profile is in use by another browser.")
+    if host != socket.gethostname():
+        cmd = _process_command(int(pid))
+        if f"--user-data-dir={profile}" not in cmd and str(profile) not in cmd:
+            raise RuntimeError("The manager profile is in use by another browser.")
     return pid
 
 
@@ -395,7 +399,24 @@ def _ensure_panel_dock_shim(data: Path) -> Path | None:
     return None
 
 
-def open_manager(port: int, data: Path) -> None:
+def _route_from_deep_link(urls: list[str] | tuple[str, ...]) -> str:
+    allowed = {"windows", "proxies", "groups", "tags", "extensions", "schedules", "trash", "logs", "settings"}
+    for raw in urls:
+        u = (raw or "").strip()
+        if not u.lower().startswith("moltskin://"):
+            continue
+        tail = u[len("moltskin://") :].lstrip("/")
+        if tail.startswith("#/"):
+            tail = tail[2:]
+        elif tail.startswith("#"):
+            tail = tail[1:].lstrip("/")
+        slug = tail.split("?", 1)[0].split("/", 1)[0].strip().lower()
+        if slug in allowed:
+            return f"#/{slug}"
+    return "#/windows"
+
+
+def open_manager(port: int, data: Path, *, route: str = "#/windows") -> None:
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (data / "panel.lock").open("a") as lock, (data / "panel.log").open("a") as log:
         with _exclusive_lock(lock):
@@ -403,7 +424,8 @@ def open_manager(port: int, data: Path) -> None:
             saved_port = data / "manager-port"
             saved_version = data / "manager-version"
             current_ver = _current_app_version()
-            app_switch = f"--app=http://127.0.0.1:{port}/#/windows"
+            target_route = route if route.startswith("#/") else "#/windows"
+            app_switch = f"--app=http://127.0.0.1:{port}/{target_route}"
             profile = data / "manager-desktop"
             previous = data / "manager-browser"
             if not profile.exists() and previous.is_dir():
@@ -417,6 +439,8 @@ def open_manager(port: int, data: Path) -> None:
             profile.mkdir(mode=0o700, exist_ok=True)
             _ensure_panel_preferences(profile, data)
             pid = manager_pid(profile, port, saved_port)
+            if pid is None and (profile / "SingletonLock").is_symlink():
+                native.cleanup_stale_chromium_lock(profile)
             if pid and current_ver and saved_version.is_file():
                 try:
                     panel_ver = saved_version.read_text(encoding="utf-8").strip()
@@ -428,6 +452,8 @@ def open_manager(port: int, data: Path) -> None:
                     if live_ver == current_ver:
                         _close_manager_windows(port, data)
                         pid = manager_pid(profile, port, saved_port)
+            if pid is None and (profile / "SingletonLock").is_symlink():
+                native.cleanup_stale_chromium_lock(profile)
             if pid and sys.platform == "win32":
                 from moltskin._platforms.windows import bring_process_to_front
 
@@ -469,7 +495,7 @@ def open_manager(port: int, data: Path) -> None:
             saved_port.write_text(str(port), encoding="utf-8")
             if current_ver:
                 saved_version.write_text(current_ver, encoding="utf-8")
-            panel_url = f"http://127.0.0.1:{port}/#/windows"
+            panel_url = f"http://127.0.0.1:{port}/{target_route}"
             args = [str(panel_binary), f"--user-data-dir={profile}", f"--moltskin-panel-port={port}",
                     "--no-first-run", "--no-default-browser-check",
                     "--disable-features=OmniboxEverywhere",
@@ -805,14 +831,16 @@ def resolve_panel_port(data: Path) -> int:
     return saved or 8765
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--show-errors", action="store_true", help="show a native alert if launch fails")
     parser.add_argument("--status", action="store_true", help="print JSON daemon status and exit")
     parser.add_argument("--quit", action="store_true", help="gracefully stop running profiles, panel, and daemon")
-    args = parser.parse_args()
+    parser.add_argument("urls", nargs="*", help=argparse.SUPPRESS)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    args = parser.parse_args([a for a in raw_argv if not a.startswith("-psn_")])
     try:
         data = Path(os.environ.get("MOLTSKIN_DATA_DIR", ROOT / "data")).expanduser().resolve()
         port = resolve_panel_port(data)
@@ -827,7 +855,7 @@ def main() -> int:
         if args.quit:
             quit_manager(port, data)
             return 0
-        open_manager(port, data)
+        open_manager(port, data, route=_route_from_deep_link(args.urls))
         return 0
     except Exception as exc:  # noqa: BLE001
         message = str(exc) or exc.__class__.__name__

@@ -1021,6 +1021,7 @@ def op_user_update(
             updates.append("startup_urls=?")
             vals.append(json.dumps(urls, ensure_ascii=False))
         compat_meta: dict[str, Any] = {}
+        fp_updates: dict[str, Any] = {}
         if "fingerprint_config" in body and body.get("fingerprint_config") is not None:
             fp_updates, compat_meta, fp_hints, fp_err = _parse_adspower_fingerprint_config(body.get("fingerprint_config"))
             if fp_err:
@@ -1056,8 +1057,19 @@ def op_user_update(
             if px_err:
                 return _err(px_err)
             if should_upd:
+                from . import profile_defaults
+
                 updates.append("proxy_id=?")
                 vals.append(px_id)
+                for sync_col, sync_val in profile_defaults.sync_proxy_bound_update_fields(
+                    conn,
+                    row,
+                    next_proxy_id=px_id,
+                    explicit_fields=fp_updates.keys(),
+                    next_chromium_version=fp_updates.get("chromium_version"),
+                ).items():
+                    updates.append(f"{sync_col}=?")
+                    vals.append(sync_val)
         if compat_meta:
             merged_meta = {**_load_compat_meta(conn, pid), **compat_meta}
             _save_compat_meta(conn, pid, merged_meta, ts)

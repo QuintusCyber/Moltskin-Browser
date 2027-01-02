@@ -213,7 +213,7 @@ def probe_account(
         "chatgpt": ("_probe_chatgpt_http", _probe_chatgpt_http, "chatgpt.com"),
         "claude": ("_probe_claude_http", _probe_claude_http, "claude.ai"),
         "muse": ("_probe_muse_http", _probe_muse_http, "muse.ai"),
-        "xiaodou": ("_probe_xiaodou_http", _probe_xiaodou_http, "xiaodoubao.ai"),
+        "xiaodou": ("_probe_xiaodou_http", _probe_xiaodou_http, "www.doubao.com"),
         "cue": ("_probe_cue_http", _probe_cue_http, "api.manus.im"),
     }
     probe_spec = http_probes.get(provider.id)

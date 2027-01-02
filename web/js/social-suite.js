@@ -891,7 +891,7 @@ async function startNewEmailWindowFlow() {
   if (typeof readModuleCheckboxes === "function" && typeof renderModuleCheckboxes === "function" && !readModuleCheckboxes("fModule").length) {
     renderModuleCheckboxes("fModule", ["social"]);
   }
-  const gmailBtn = document.querySelector('#fSocialPlatformsGrid [data-plat="gmail"]');
+  const gmailBtn = document.querySelector('#fSocialPlatformsGrid [data-plat-opt="gmail"]');
   if (gmailBtn && !gmailBtn.classList.contains("active")) gmailBtn.click();
   if ($("fName") && !$("fName").value.trim()) {
     const taken = new Set((state.profiles || []).map((p) => String(p.name || "").trim()));

@@ -730,18 +730,24 @@ def _migrate_freeze_legacy_media_chassis(conn: sqlite3.Connection) -> None:
     from .. import chromium
 
     rows = conn.execute(
-        "SELECT id, user_data_dir, chromium_platform, chromium_screen, chromium_webgl "
+        "SELECT id, user_data_dir, chromium_platform, chromium_screen, chromium_webgl, "
+        "chromium_canvas_noise, chromium_audio_noise "
         "FROM profiles WHERE COALESCE(open_count, 0) > 0 OR last_opened_at IS NOT NULL OR last_session_id IS NOT NULL"
     ).fetchall()
     host_family = chromium._host_platform_family()
     for row in rows:
         try:
+            target_family = chromium._platform_family(str(row["chromium_platform"] or ""))
+            cross_os = target_family != host_family
+            has_noise = bool(row["chromium_canvas_noise"] or row["chromium_audio_noise"])
+            if not cross_os and not has_noise:
+                continue
             pdir = config.stored_profile_directory(row["id"], row["user_data_dir"])
+            if pdir.is_symlink():
+                continue
             pdir.mkdir(mode=0o700, parents=True, exist_ok=True)
             if (pdir / chromium.MEDIA_CHASSIS_PIN_FILENAME).is_file():
                 continue
-            target_family = chromium._platform_family(str(row["chromium_platform"] or ""))
-            cross_os = target_family != host_family
             legacy_chassis = chromium._infer_media_devices_chassis(
                 target_family,
                 str(row["chromium_screen"] or ""),

@@ -1183,61 +1183,88 @@ def minimize_browser_window(profile_dir: str | Path) -> bool:
         return False
 
 
+_SHUTDOWN_PAGEHIDE_FLUSH_JS = """
+(() => {
+  const wins = [window];
+  try {
+    for (let i = 0; i < window.frames.length; i++) {
+      try {
+        if (window.frames[i] && window.frames[i].document) wins.push(window.frames[i]);
+      } catch (_) {}
+    }
+  } catch (_) {}
+  for (const w of wins) {
+    try {
+      w.document.dispatchEvent(new w.Event('visibilitychange'));
+    } catch (_) {}
+    try {
+      w.dispatchEvent(new w.PageTransitionEvent('pagehide', { persisted: false }));
+    } catch (_) {}
+    try {
+      const snap = String(w.document.cookie || '');
+      Object.defineProperty(w.document, 'cookie', {
+        configurable: true,
+        get: () => snap,
+        set: () => snap,
+      });
+    } catch (_) {}
+  }
+  return true;
+})()
+"""
+
+
 def _flush_page_unloads_for_shutdown(cdp_sess: CDPBrowserSession, *, budget_sec: float = 0.45) -> None:
-    """Close open http(s) page targets against an about:blank anchor tab so ``pagehide`` /
-    ``visibilitychange`` / ``unload`` cookie writes settle into ``CookieMonster`` before
-    ``Storage.getCookies`` runs during graceful ``stop()`` (Issue #421).
+    """Dispatch ``visibilitychange`` + ``pagehide`` on open http(s) tabs and seal ``document.cookie``
+    right before ``Browser.close`` without closing tabs (preserving Chromium ``SessionRestore`` tab
+    history while ensuring all ``pagehide`` cookie writes/rotations are captured by ``Storage.getCookies``
+    with zero post-snapshot SQLite mtime drift, Issue #421).
     """
     try:
         targets = cdp_sess.call("Target.getTargets").get("targetInfos") or []
     except Exception:
         return
     web_tids: list[str] = []
-    has_blank_anchor = False
     for info in targets:
         if not isinstance(info, dict) or info.get("type") != "page":
             continue
         tid = str(info.get("targetId") or "")
         url = str(info.get("url") or "")
-        if not tid:
+        if not tid or not url.startswith(("http://", "https://")):
             continue
-        if url.startswith(("http://", "https://")):
-            web_tids.append(tid)
-        elif url in ("about:blank", "chrome://newtab/", ""):
-            has_blank_anchor = True
+        if "/workbench/" in url and ("127.0.0.1" in url or "localhost" in url):
+            continue
+        web_tids.append(tid)
     if not web_tids:
         return
-    if not has_blank_anchor:
-        try:
-            created = cdp_sess.call("Target.createTarget", {"url": "about:blank", "background": True})
-            has_blank_anchor = bool(isinstance(created, dict) and created.get("targetId"))
-        except Exception:
-            return
-    if not has_blank_anchor:
-        return
-    closed_any = False
-    for tid in web_tids:
-        try:
-            cdp_sess.call("Target.closeTarget", {"targetId": tid})
-            closed_any = True
-        except Exception:
-            pass
-    if not closed_any:
-        return
-    pending_tids = set(web_tids)
-    deadline = time.monotonic() + max(0.05, min(float(budget_sec), 0.8))
-    while time.monotonic() < deadline and pending_tids:
-        time.sleep(0.02)
-        try:
-            cur_infos = cdp_sess.call("Target.getTargets").get("targetInfos") or []
-            live = {
-                str(i.get("targetId") or "")
-                for i in cur_infos
-                if isinstance(i, dict) and i.get("type") == "page"
-            }
-            pending_tids &= live
-        except Exception:
-            break
+    deadline = time.monotonic() + max(0.08, min(float(budget_sec), 0.8))
+    prev_deadline = getattr(cdp_sess._ws, "read_deadline", None)
+    try:
+        for tid in web_tids:
+            rem = deadline - time.monotonic()
+            if rem <= 0.02:
+                break
+            cdp_sess._ws.read_deadline = time.monotonic() + min(0.2, rem)
+            sid = ""
+            try:
+                attached = cdp_sess.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
+                sid = str((attached or {}).get("sessionId") or "")
+                if sid:
+                    cdp_sess.call(
+                        "Runtime.evaluate",
+                        {"expression": _SHUTDOWN_PAGEHIDE_FLUSH_JS, "returnByValue": True},
+                        session_id=sid,
+                    )
+            except Exception:
+                pass
+            finally:
+                if sid:
+                    try:
+                        cdp_sess.call("Target.detachFromTarget", {"sessionId": sid})
+                    except Exception:
+                        pass
+    finally:
+        cdp_sess._ws.read_deadline = prev_deadline
 
 
 def export_live_cookies(

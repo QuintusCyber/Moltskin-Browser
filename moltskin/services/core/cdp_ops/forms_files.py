@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -130,16 +131,83 @@ def _select_option_trusted_op(
     target_val = str(info.get("target_value") or "")
     target_idx = int(info.get("target_index", -1))
     before_url = str(info.get("page_url") or "")
+    has_intermediate_changes = len(keys) > 1 and (
+        not info.get("multi_prefix") or int(info.get("multi_changes") or 0) > 0
+    )
     keystrokes = 0
 
     if keys:
+        track_token = f"__ms_sel_{uuid.uuid4().hex}" if has_intermediate_changes else ""
+        if track_token:
+            yield eval_isolated(
+                sid,
+                f"""
+                (() => {{
+                  const el = {find_expr};
+                  if (el) globalThis[{json.dumps(track_token)}] = new WeakRef(el);
+                }})()
+                """,
+            )
         spd = max(0.25, min(float(speed or 1.0), 4.0))
         inter_gap = min(0.055 / spd, 0.09)  # Keep well below Blink's 1.0s TypeAhead timeout
-        for idx, k in enumerate(keys):
-            if idx > 0 and inter_gap > 0:
-                yield sleep(inter_gap)
-            yield from dispatch_key_op(sid, k, humanized=True, speed=speed)
-            keystrokes += 1
+        aborted_intermediate = False
+        same_url_rehydrated = False
+        try:
+            for idx, k in enumerate(keys):
+                if idx > 0 and inter_gap > 0:
+                    yield sleep(inter_gap)
+                yield from dispatch_key_op(sid, k, humanized=True, speed=speed)
+                keystrokes += 1
+                if has_intermediate_changes and idx < len(keys) - 1:
+                    try:
+                        step_state = yield eval_isolated(
+                            sid,
+                            f"""
+                            (() => {{
+                              const ref = globalThis[{json.dumps(track_token)}];
+                              const orig = ref && ref.deref ? ref.deref() : null;
+                              const cur = {find_expr};
+                              const url = (orig && orig.ownerDocument && orig.ownerDocument.URL) || location.href;
+                              return {{
+                                same_node: Boolean(orig && orig.isConnected && cur === orig),
+                                has_replacement: Boolean(cur && cur.isConnected && cur.tagName && cur.tagName.toLowerCase() === 'select'),
+                                url,
+                              }};
+                            }})()
+                            """,
+                        )
+                    except CDPError as exc:
+                        if any(hint in exc.message.lower() for hint in _NAV_LOST_HINTS):
+                            aborted_intermediate = True
+                            break
+                        raise
+                    if not isinstance(step_state, dict) or not step_state.get("same_node") or (
+                        before_url and step_state.get("url") and step_state.get("url") != before_url
+                    ):
+                        same_url_rehydrated = bool(
+                            isinstance(step_state, dict)
+                            and step_state.get("has_replacement")
+                            and (not before_url or step_state.get("url") == before_url)
+                        )
+                        aborted_intermediate = True
+                        break
+        finally:
+            if track_token:
+                try:
+                    yield eval_isolated(sid, f"(() => {{ delete globalThis[{json.dumps(track_token)}]; }})()")
+                except CDPError:
+                    pass
+
+        if aborted_intermediate:
+            if same_url_rehydrated:
+                sel_res = yield eval_isolated(sid, _select_option_js(selector, value))
+                if isinstance(sel_res, dict) and sel_res.get("matched") and str(sel_res.get("value") or "") == target_val:
+                    return True, keystrokes, True
+            raise CDPError(
+                "SELECT_UNVERIFIED",
+                f"下拉框多步切换在到达目标值 {value!r} 前触发了中间项页面跳转或节点卸载，未能确认最终选中项",
+                409,
+            )
 
         try:
             post = yield eval_isolated(
@@ -156,11 +224,23 @@ def _select_option_trusted_op(
         except CDPError as exc:
             low = exc.message.lower()
             if any(hint in low for hint in _NAV_LOST_HINTS):
+                if has_intermediate_changes:
+                    raise CDPError(
+                        "SELECT_UNVERIFIED",
+                        f"下拉框多步切换期间页面已跳转，无法确认最终选中项是否为 {value!r}",
+                        409,
+                    ) from exc
                 return True, keystrokes, False
             raise
 
         if isinstance(post, dict):
             if post.get("gone") or (before_url and post.get("url") and post.get("url") != before_url):
+                if has_intermediate_changes:
+                    raise CDPError(
+                        "SELECT_UNVERIFIED",
+                        f"下拉框多步切换期间页面已跳转或控件已卸载，无法确认最终选中项是否为 {value!r}",
+                        409,
+                    )
                 return True, keystrokes, False
             if int(post.get("index", -2)) == target_idx and str(post.get("value") or "") == target_val:
                 return True, keystrokes, False

@@ -238,7 +238,7 @@ def execute_steps(
                 results.append({"step": idx, "action": action, "ok": True, "matched": res})
             elif action == "handle_dialog":
                 res = session.handle_dialog(
-                    accept=_coerce_bool(step.get("accept"), True),
+                    accept=_coerce_bool(step.get("accept"), False),
                     prompt_text=str(step.get("prompt_text") or ""),
                 )
                 results.append({"step": idx, "action": action, "ok": True, **res})

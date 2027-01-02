@@ -332,11 +332,9 @@ def align_portable_mtime_after_confirmed_stop(
     *,
     stop_started_utc: int,
 ) -> bool:
-    """Align portable snapshot mtime after a graceful ``stop()`` when OS keychain blocks offline decrypt.
-
-    Succeeds only if every persistent unpartitioned SQLite cookie key was already exported
-    into ``moltskin-portable-cookies.enc`` milliseconds earlier during the same ``stop()``
-    call and its ``last_update_utc`` fell within ``[stop_started_utc, now + 1s]``.
+    """Align portable snapshot mtime after a graceful ``stop()`` only when every post-snapshot
+    persistent SQLite row can be value- and attribute-verified against ``moltskin-portable-cookies.enc``
+    within ``[stop_started_utc - 1s, now + 1s]`` (Issue #421).
     """
     base = Path(user_data_dir)
     snapshot = base / CHROMIUM_PORTABLE_FILENAME
@@ -356,6 +354,7 @@ def align_portable_mtime_after_confirmed_stop(
     upper_utc = _chromium_now_utc() + 1_000_000
     needs_touch = False
     max_upd_utc = portable_time
+    local_keys: list[tuple[bytes, str, bytes]] | None = None
 
     for rel in CHROMIUM_COOKIE_DATABASES:
         cand = base / rel
@@ -366,9 +365,11 @@ def align_portable_mtime_after_confirmed_stop(
         try:
             conn, tmp_ctx = _open_cookie_db_readonly(cand)
             conn.row_factory = sqlite3.Row
+            db_version = _query_cookie_db_version(conn)
             rows = conn.execute(
                 "SELECT host_key, top_frame_site_key, name, value, encrypted_value, path, "
-                "has_expires, is_persistent, last_update_utc FROM cookies"
+                "expires_utc, is_secure, is_httponly, has_expires, is_persistent, samesite, "
+                "last_update_utc FROM cookies"
             ).fetchall()
             for row in rows:
                 is_session = not row["has_expires"] or not row["is_persistent"]
@@ -378,11 +379,42 @@ def align_portable_mtime_after_confirmed_stop(
                 if is_session or (enc and not val and top_site):
                     continue
                 key = (str(row["host_key"]), str(row["path"] or "/"), str(row["name"]), top_site)
-                if key not in exported:
+                exp_item = exported.get(key)
+                if exp_item is None:
                     return False
                 upd = int(row["last_update_utc"] or 0)
                 if upd > portable_time:
                     if not (stop_started_utc - 1_000_000 <= upd <= upper_utc):
+                        return False
+                    if val and enc:
+                        return False
+                    if enc and not val:
+                        if local_keys is None:
+                            local_keys = resolve_local_cookie_keys(base)
+                        decrypted = (
+                            decrypt_cookie_encrypted_value(
+                                enc,
+                                host_key=str(row["host_key"]),
+                                db_version=db_version,
+                                keys=local_keys,
+                            )
+                            if local_keys
+                            else None
+                        )
+                        if decrypted is None:
+                            return False
+                        actual_val = decrypted
+                    else:
+                        actual_val = val
+                    row_expires = _chromium_utc_to_unix(int(row["expires_utc"] or 0))
+                    row_same_site = CHROMIUM_INT_TO_SAME_SITE.get(row["samesite"], "unspecified")
+                    if (
+                        actual_val != exp_item.get("value")
+                        or abs(float(row_expires) - float(exp_item.get("expires", -1))) > 1.0
+                        or bool(row["is_secure"]) != bool(exp_item.get("secure"))
+                        or bool(row["is_httponly"]) != bool(exp_item.get("httpOnly"))
+                        or row_same_site != str(exp_item.get("sameSite") or "unspecified")
+                    ):
                         return False
                     needs_touch = True
                     max_upd_utc = max(max_upd_utc, upd)

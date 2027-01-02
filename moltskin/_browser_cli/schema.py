@@ -98,7 +98,7 @@ API_SCHEMA: dict[str, dict[str, str]] = {
         ),
         "press(key, humanize=None, speed=1.0)": "Press keyboard key (e.g. 'Enter', 'Escape', 'Tab', 'Backspace').",
         "scroll(delta_y=600, delta_x=0, target=None, x=None, y=None, humanize=None, speed=1.0)": "Scroll the active page or a specific container.",
-        "handle_dialog(accept=True, prompt_text='')": "Accept or dismiss an already-open JS alert/confirm/prompt dialog.",
+        "handle_dialog(accept=False, prompt_text='')": "Dismiss (or accept with accept=True) an already-open JS alert/confirm/prompt dialog.",
         "wait_for_download(action, save_dir=None, timeout=30.0, humanize=None)": (
             "Configure download directory, invoke action (callable or target to click), wait for completion, and return {path, name, size}."
         ),

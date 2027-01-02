@@ -97,6 +97,47 @@ def _navigation_attempt(profile_dir: str | Path, target_id: str):
                 del _active_navigations[key]
 
 
+_active_targets_by_profile: dict[str, str] = {}
+
+
+def _profile_target_key(profile_dir: str | Path | None) -> str:
+    if not profile_dir:
+        return ""
+    try:
+        return str(Path(profile_dir).resolve())
+    except OSError:
+        return str(profile_dir)
+
+
+def remember_active_target(profile_dir: str | Path | None, target_id: str) -> None:
+    pkey = _profile_target_key(profile_dir)
+    tid = str(target_id or "").strip()
+    if not pkey or not tid:
+        return
+    with _navigation_lock:
+        _active_targets_by_profile[pkey] = tid
+        if len(_active_targets_by_profile) > 512:
+            _active_targets_by_profile.pop(next(iter(_active_targets_by_profile)))
+
+
+def forget_active_target(profile_dir: str | Path | None, target_id: str = "") -> None:
+    pkey = _profile_target_key(profile_dir)
+    if not pkey:
+        return
+    tid = str(target_id or "").strip()
+    with _navigation_lock:
+        if not tid or _active_targets_by_profile.get(pkey) == tid:
+            _active_targets_by_profile.pop(pkey, None)
+
+
+def preferred_active_target(profile_dir: str | Path | None) -> str:
+    pkey = _profile_target_key(profile_dir)
+    if not pkey:
+        return ""
+    with _navigation_lock:
+        return _active_targets_by_profile.get(pkey, "")
+
+
 def _mask_ws_payload(payload: bytes, key: bytes) -> bytearray:
     """Apply the repeating four-byte WebSocket mask in bounded, key-aligned blocks."""
     masked = bytearray(len(payload))
@@ -1319,7 +1360,17 @@ def _inspect_select_js(selector: str, value: str) -> str:
   const targetEnabledIdx = enabled.findIndex((o) => o.index === targetIndex);
   const isMultiple = Boolean(el.multiple);
   const isListbox = isMultiple || Number(el.size || 0) > 1;
-  const hasOnchangeAttr = Boolean(el.getAttribute('onchange') || typeof el.onchange === 'function');
+  const form = el.form || (el.closest ? el.closest('form') : null);
+  const hxTrig = String(el.getAttribute('hx-trigger') || (form && form.getAttribute('hx-trigger')) || '').toLowerCase();
+  const hasOnchangeAttr = Boolean(
+    el.getAttribute('onchange')
+    || typeof el.onchange === 'function'
+    || el.hasAttribute('data-autosubmit')
+    || el.hasAttribute('hx-get')
+    || el.hasAttribute('hx-post')
+    || hxTrig.includes('change')
+    || (form && (form.getAttribute('onchange') || typeof form.onchange === 'function' || form.hasAttribute('data-autosubmit')))
+  );
   const docUrl = (el.ownerDocument && el.ownerDocument.URL) || location.href;
 
   // Simulate Blink's TypeAhead::HandleEvent (kMatchPrefix | kCycleFirstChar) over all options.

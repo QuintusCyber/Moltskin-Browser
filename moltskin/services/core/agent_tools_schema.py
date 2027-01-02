@@ -555,7 +555,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "profile_id": {"type": "string"},
-                    "accept": {"type": "boolean", "description": "true 确认，false 取消"},
+                    "accept": {"type": "boolean", "description": "是否确认弹窗（默认 false 安全取消；需确认时显式传 true）"},
                     "prompt_text": {"type": "string", "description": "可选：prompt 弹窗输入内容"},
                     "target_id": {"type": "string"},
                 },

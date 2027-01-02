@@ -436,7 +436,7 @@ async def handle_profile_page_dialog(profile_id: str, payload: dict[str, Any] | 
             "data": await cdp_async.dispatch(
                 "handle_dialog",
                 directory,
-                accept=bool(body.get("accept", True)),
+                accept=bool(body.get("accept", False)),
                 prompt_text=str(body.get("prompt_text") or ""),
                 target_id=tid,
             )

@@ -140,11 +140,18 @@ def check_snapshot_source(
     if state.get("needs_review"):
         last_err = str(state.get("last_error") or "")
         if any(marker in last_err for marker in _STALE_COOKIE_SNAPSHOT_ERRORS):
-            from .sqlite_store import reconcile_portable_snapshot_from_sqlite
+            from .sqlite_store import read_chromium_cookies, reconcile_portable_snapshot_from_sqlite
 
             reconcile_fn = _facade("reconcile_portable_snapshot_from_sqlite", reconcile_portable_snapshot_from_sqlite)
             if reconcile_fn(base):
                 return True
+            if "便携快照与浏览器数据库不一致" in last_err:
+                read_fn = _facade("read_chromium_cookies", read_chromium_cookies)
+                try:
+                    read_fn(base, strict=True)
+                    return True
+                except CookieSnapshotError:
+                    pass
         if not allow_unseeded_force:
             raise CookieSnapshotError(
                 "上次退出未能确认，已暂停发布。请检查本机窗口并从面板关闭，或手动拉取云端版本。",

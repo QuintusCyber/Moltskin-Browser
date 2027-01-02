@@ -294,8 +294,6 @@ def reconcile_portable_snapshot_from_sqlite(
                 "httpOnly": bool(row["is_httponly"]),
                 "sameSite": CHROMIUM_INT_TO_SAME_SITE.get(row["samesite"], "unspecified"),
             }
-            if row["has_cross_site_ancestor"]:
-                raw_cookie["isPartitionedAttributeSet"] = True
             try:
                 persistent_by_key[key] = _normalize_persisted(raw_cookie)
                 latest_rank_by_key[key] = row_rank
@@ -420,11 +418,14 @@ def read_chromium_cookies(user_data_dir: str | Path, domain: str = "", *, strict
         pending_keys.add(pkey)
         if not strict:
             merged.setdefault(pkey, item)
-    portable_time = _unix_to_chromium_utc((base / CHROMIUM_PORTABLE_FILENAME).stat().st_mtime) if strict and merged else 0
+    portable_mtime_sec = (base / CHROMIUM_PORTABLE_FILENAME).stat().st_mtime if strict and merged else 0.0
+    portable_time = _unix_to_chromium_utc(portable_mtime_sec) if portable_mtime_sec else 0
     local_keys: list[tuple[str, bytes]] | None = None
     seen = set()
     sqlite_rank_by_key: dict[tuple[str, str, str, str], int] = {}
     has_db = False
+    total_sqlite_rows = 0
+    newest_db_mtime = 0.0
 
     for candidate in (base / rel for rel in CHROMIUM_COOKIE_DATABASES):
         if strict:
@@ -434,6 +435,13 @@ def read_chromium_cookies(user_data_dir: str | Path, domain: str = "", *, strict
         if not candidate.is_file() or candidate.is_symlink():
             continue
         has_db = True
+        for sfx in ("", "-wal", "-journal"):
+            comp = Path(str(candidate) + sfx)
+            try:
+                if comp.is_file() and not comp.is_symlink():
+                    newest_db_mtime = max(newest_db_mtime, comp.stat().st_mtime)
+            except OSError:
+                pass
         conn = None
         tmp_ctx = None
         try:
@@ -445,6 +453,7 @@ def read_chromium_cookies(user_data_dir: str | Path, domain: str = "", *, strict
                 "encrypted_value, path, expires_utc, is_secure, is_httponly, has_expires, "
                 "is_persistent, samesite, last_update_utc FROM cookies"
             ).fetchall()
+            total_sqlite_rows += len(rows)
             for row in rows:
                 val = row["value"] or ""
                 enc = row["encrypted_value"] or b""
@@ -518,7 +527,7 @@ def read_chromium_cookies(user_data_dir: str | Path, domain: str = "", *, strict
                 if top_site:
                     item["partitionKey"] = top_site
                     item["isPartitionedAttributeSet"] = True
-                elif row["has_cross_site_ancestor"]:
+                elif row["has_cross_site_ancestor"] and not enc:
                     item["isPartitionedAttributeSet"] = True
                 merged[key] = item
                 if not strict:
@@ -533,7 +542,9 @@ def read_chromium_cookies(user_data_dir: str | Path, domain: str = "", *, strict
             if tmp_ctx is not None:
                 tmp_ctx.cleanup()
 
-    if strict and has_db and any(
+    if strict and has_db and not (
+        total_sqlite_rows == 0 and newest_db_mtime <= portable_mtime_sec
+    ) and any(
         key not in seen and key not in pending_keys and item["expires"] != -1
         for key, item in merged.items()
     ):

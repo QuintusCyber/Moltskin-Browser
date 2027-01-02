@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import json
+import os
 from pathlib import Path
+import time
 from typing import Any
 
 from .. import secret_store
@@ -147,6 +149,12 @@ def write_chromium_cookies(
 
     if portable_encoded is None:
         portable_target.unlink(missing_ok=True)
+    elif db_path.is_file() and not db_path.is_symlink():
+        try:
+            aligned_ts = max(time.time(), db_path.stat().st_mtime)
+            os.utime(portable_target, (aligned_ts, aligned_ts))
+        except OSError:
+            pass
     if pending_encoded is None:
         pending_target.unlink(missing_ok=True)
     if replace_all and not items:

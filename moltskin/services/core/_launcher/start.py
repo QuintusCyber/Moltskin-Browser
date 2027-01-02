@@ -238,7 +238,14 @@ def _launch_impl(
     # turns IP alignment back on, it keeps the host OS language/timezone (empty = system default).
     from .. import default_browser as _default_browser
 
-    follow_system_locale = (not locale_auto_flag) and _default_browser.is_protected_personal_profile(profile_id)
+    is_personal_profile = _default_browser.is_protected_personal_profile(profile_id)
+    follow_system_locale = (not locale_auto_flag) and is_personal_profile
+    effective_geolocation = str(profile["geolocation"] or "standard")
+    if effective_geolocation == "standard" and proxy and not is_personal_profile:
+        # Pre-v1.0.23 legacy proxied profiles defaulted to geolocation='standard';
+        # upgrade launch-time policy to 'auto' so navigator.geolocation follows the
+        # proxy exit IP (or blocks fail-closed) instead of leaking host Wi-Fi city.
+        effective_geolocation = "auto"
     if follow_system_locale:
         pass
     elif proxy:
@@ -262,7 +269,7 @@ def _launch_impl(
             )
             or (profile["webrtc_policy"] == "proxy" and not custom_webrtc_ip and not str(proxy.get("exit_ip") or "").strip())
             or (
-                profile["geolocation"] == "auto"
+                effective_geolocation == "auto"
                 and proxy.get("latitude") is None
                 and not str(proxy.get("exit_ip") or "").strip()
             )
@@ -345,7 +352,7 @@ def _launch_impl(
                 effective_timezone = ip_tz or effective_timezone
 
     geolocation_coords: tuple[float, float, float] | None = None
-    if profile["geolocation"] == "custom":
+    if effective_geolocation == "custom":
         lat = profile["geolocation_latitude"]
         lon = profile["geolocation_longitude"]
         if lat is None or lon is None:
@@ -353,9 +360,9 @@ def _launch_impl(
             raise LaunchError("INVALID_GEOLOCATION", "自定义定位模式必须填写经度和纬度", 422)
         acc = float(profile["geolocation_accuracy"] or 25.0)
         geolocation_coords = (float(lat), float(lon), acc)
-    elif profile["geolocation"] == "auto" and proxy:
+    elif effective_geolocation == "auto" and proxy:
         geolocation_coords = geoip.coordinates_for_profile_proxy(proxy, profile_id)
-    elif profile["geolocation"] == "auto" and not proxy:
+    elif effective_geolocation == "auto" and not proxy:
         from .. import proxy_checker as _proxy_checker
 
         cached_direct = _proxy_checker.cached_direct_ip(max_age=300.0)
@@ -465,7 +472,7 @@ def _launch_impl(
             chromium_mute_audio=bool(profile["chromium_mute_audio"]),
             chromium_renderer_limit=profile["chromium_renderer_limit"],
             media_capture=profile["media_capture"],
-            geolocation=profile["geolocation"],
+            geolocation=effective_geolocation,
             hardware_reporting=profile["hardware_reporting"],
             canvas_readback=profile["canvas_readback"],
             webgl_debug_info=profile["webgl_debug_info"],

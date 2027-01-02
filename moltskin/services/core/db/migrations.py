@@ -334,6 +334,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for name, ddl in (
         ("title_custom", "INTEGER NOT NULL DEFAULT 0 CHECK (title_custom IN (0,1))"),
         ("pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0,1))"),
+        ("pending_confirm_json", "TEXT NOT NULL DEFAULT ''"),
     ):
         if thread_columns and name not in thread_columns:
             conn.execute(f"ALTER TABLE agent_threads ADD COLUMN {name} {ddl}")

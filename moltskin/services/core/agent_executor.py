@@ -45,7 +45,8 @@ from .agent_tools import (
     is_local_llm_url,
     resolve_profile_ref,
 )
-from .agent_tools.common import _hook
+from .agent_tools.common import _hook, parse_tool_args_object as _parse_tool_args_object
+from .agent_tools.gates import is_safe_mode_permitted_tool
 from .agent_tools_schema import READ_ONLY_TOOLS
 
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.S | re.I)
@@ -82,33 +83,6 @@ _NON_RESETTING_OBSERVE_TOOLS = frozenset({
     "read_window_memory",
     "compare_windows_snapshots",
 })
-
-
-def _parse_tool_args_object(raw_args: Any) -> tuple[dict[str, Any], str]:
-    """Parse tool arguments JSON, unwrapping markdown code fences and double-encoded JSON strings."""
-    if isinstance(raw_args, dict):
-        return dict(raw_args), ""
-    if raw_args is None:
-        return {}, ""
-    if not isinstance(raw_args, str):
-        return {}, f"工具参数必须为 JSON 对象，实际收到 {type(raw_args).__name__}"
-    text = raw_args.strip()
-    if not text:
-        return {}, ""
-    m_fence = _CODE_FENCE_RE.match(text)
-    if m_fence:
-        text = m_fence.group(1).strip()
-    try:
-        parsed: Any = json.loads(text)
-        if isinstance(parsed, str):
-            inner = parsed.strip()
-            if inner.startswith("{") and inner.endswith("}"):
-                parsed = json.loads(inner)
-        if not isinstance(parsed, dict):
-            return {}, f"工具参数必须为 JSON 对象，实际收到 {type(parsed).__name__}"
-        return parsed, ""
-    except Exception as exc:  # noqa: BLE001
-        return {}, f"工具参数 JSON 解析失败：{exc}（请重新输出合法完整的 JSON 参数）"
 
 
 def _normalize_tool_profile_args(
@@ -1190,6 +1164,20 @@ class _AgentExecutorMixin:
                             "ok": False,
                             "result": {"error": parse_err, "code": "JSON_PARSE_ERROR"},
                             "summary": f"参数错误：{parse_err[:80]}",
+                            "preview_image": None,
+                            "window_frames": [],
+                            "cursors": {},
+                            "card": None,
+                        }
+                    if mode == "safe" and not is_safe_mode_permitted_tool(m["tool"], m["args"]):
+                        return {
+                            "w_idx": w_idx,
+                            "ok": False,
+                            "result": {
+                                "error": f"当前处于只读安全模式（safe），已禁止执行修改/交互工具 `{m['tool']}`",
+                                "code": "SAFE_MODE_BLOCKED",
+                            },
+                            "summary": f"只读安全模式已拦截 `{m['tool']}`",
                             "preview_image": None,
                             "window_frames": [],
                             "cursors": {},

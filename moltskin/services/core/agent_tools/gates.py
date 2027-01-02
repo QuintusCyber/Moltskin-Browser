@@ -10,7 +10,7 @@ from typing import Any
 
 from .. import config, db
 from ..agent_memory import _profile_brief, _strip_dir
-from ..agent_tools_schema import _MAX_SNAPSHOT_WINDOWS, READ_ONLY_TOOLS
+from ..agent_tools_schema import _MAX_SNAPSHOT_WINDOWS, READ_ONLY_TOOLS, STRICT_SAFE_READ_ONLY_TOOLS
 from ..secret_store import encrypt
 from .common import (
     _extract_target_profile_ids,
@@ -19,6 +19,7 @@ from .common import (
     coerce_float,
     get_active_session_id,
     is_publish_or_irreversible_hint,
+    parse_tool_args_object,
 )
 
 _AT_REF_RE = re.compile(r"^@e?(\d+)$")
@@ -91,16 +92,17 @@ def _is_high_impact_or_publish(tool_name: str, args: dict[str, Any]) -> bool:
     if tool_name == "autofill_login" and coerce_bool(args.get("submit"), False):
         return True
     if tool_name == "press_key" and (
-        coerce_bool(args.get("is_submit"), False) or _is_enter_submit_key(args.get("key"))
+        coerce_bool(args.get("is_submit"), False) or _is_enter_submit_key(args.get("key") or "Enter")
     ):
         return True
     if tool_name == "click_element":
         if str(args.get("purpose") or "") == "publish_or_submit":
             return True
         sel = str(args.get("selector") or "")
+        click_pid = str(args.get("profile_id") or "").strip()
         from ..cdp_common import lookup_snapshot_ref_hint
 
-        hint = lookup_snapshot_ref_hint(sel)
+        hint = lookup_snapshot_ref_hint(sel) or _lookup_agent_at_ref_hint(click_pid, sel)
         if hint and is_publish_or_irreversible_hint(f"{sel} {hint}"):
             return True
         if not hint and is_publish_or_irreversible_hint(sel):
@@ -115,7 +117,7 @@ def _is_high_impact_or_publish(tool_name: str, args: dict[str, Any]) -> bool:
                 return True
             if act == "fill" and coerce_bool(st.get("submit"), False):
                 return True
-            if act == "press" and _is_enter_submit_key(st.get("key")):
+            if act == "press" and _is_enter_submit_key(st.get("key") or "Enter"):
                 return True
             if act == "click":
                 tgt = str(st.get("target") or st.get("selector") or "")
@@ -137,7 +139,8 @@ def _is_high_impact_or_publish(tool_name: str, args: dict[str, Any]) -> bool:
             if coerce_bool(t.get("autofill"), False) or _is_enter_submit_key(t.get("key")):
                 return True
             csel = str(t.get("click_selector") or "")
-            hint = lookup_snapshot_ref_hint(csel)
+            t_pid = str(t.get("profile_id") or "").strip()
+            hint = lookup_snapshot_ref_hint(csel) or _lookup_agent_at_ref_hint(t_pid, csel)
             if hint and is_publish_or_irreversible_hint(f"{csel} {hint}"):
                 return True
             if not hint and csel and is_publish_or_irreversible_hint(csel):
@@ -437,6 +440,14 @@ _CURATED_DESCRIBE_TOOLS = frozenset(
 _CREDENTIAL_TOOLS = frozenset({"autofill_login", "get_profile_totp", "read_verification_code"})
 
 
+def is_safe_mode_permitted_tool(tool_name: str, args: dict[str, Any]) -> bool:
+    if tool_name in STRICT_SAFE_READ_ONLY_TOOLS:
+        return True
+    if tool_name == "manage_tab" and str(args.get("action") or "list").strip().lower() == "list":
+        return True
+    return False
+
+
 def _needs_confirmation(
     mode: str,
     tool_name: str,
@@ -444,6 +455,9 @@ def _needs_confirmation(
     approved_profiles_in_turn: set[str],
 ) -> str | None:
     """Return `'picker'`, `'takeover'`, `'publish'`, or `'account'` if interactive confirmation is required."""
+    if mode == "safe":
+        # Non-interactive scheduled read-only mode rejects write tools directly in _exec_member.
+        return None
     if tool_name == "ask_account_choice":
         return "picker"
     if tool_name == "request_human_takeover":
@@ -481,9 +495,8 @@ def _extract_editable_drafts(remaining_calls: list[dict[str, Any]]) -> list[dict
         call_id = str(tc.get("id") or "")
         fn = tc.get("function") or {}
         t_name = str(fn.get("name") or "")
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except Exception:  # noqa: BLE001
+        args, parse_err = parse_tool_args_object(fn.get("arguments") or "{}")
+        if parse_err:
             continue
         if t_name == "type_text_human" and str(args.get("text") or "").strip():
             prof = _strip_dir(_hook("_profile_brief", _profile_brief)(str(args.get("profile_id") or "")))
@@ -523,9 +536,8 @@ def _apply_draft_overrides(remaining_calls: list[dict[str, Any]], overrides: dic
         call_id = str(tc.get("id") or "")
         fn = tc.get("function") or {}
         t_name = str(fn.get("name") or "")
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except Exception:  # noqa: BLE001
+        args, parse_err = parse_tool_args_object(fn.get("arguments") or "{}")
+        if parse_err:
             continue
         changed = False
         if t_name == "type_text_human" and call_id in overrides:
@@ -639,11 +651,8 @@ def _apply_autofill_overrides(
         fn = tc.get("function") or {}
         t_name = str(fn.get("name") or "")
         cid = str(tc.get("id") or "").strip()
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except Exception:  # noqa: BLE001
-            continue
-        if not isinstance(args, dict):
+        args, parse_err = parse_tool_args_object(fn.get("arguments") or "{}")
+        if parse_err:
             continue
         changed = False
         if t_name == "autofill_login":
@@ -682,13 +691,18 @@ def _filter_calls_by_selected_profiles(
     for tc in remaining_calls:
         fn = tc.get("function") or {}
         t_name = str(fn.get("name") or "")
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except Exception:  # noqa: BLE001
-            kept.append(tc)
-            continue
-        if not isinstance(args, dict):
-            kept.append(tc)
+        args, parse_err = parse_tool_args_object(fn.get("arguments") or "{}")
+        if parse_err:
+            skipped_msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": json.dumps(
+                        {"approved": False, "skipped": True, "error": parse_err},
+                        ensure_ascii=False,
+                    ),
+                }
+            )
             continue
         pids = _extract_target_profile_ids(t_name, args)
         if not pids:

@@ -30,6 +30,9 @@ READ_ONLY_TOOLS = frozenset(
     }
 )
 
+# Strict zero-mutation observation tools permitted in scheduled `mode="safe"` read-only runs.
+STRICT_SAFE_READ_ONLY_TOOLS = READ_ONLY_TOOLS - {"create_profile", "save_window_memory"}
+
 
 
 _MAX_SNAPSHOT_WINDOWS = 8

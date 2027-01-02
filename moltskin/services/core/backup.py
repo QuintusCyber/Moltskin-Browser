@@ -945,7 +945,7 @@ def _restore_locked(archive: bytes, *, passphrase: str | None = None) -> dict[st
                     ).fetchone():
                         conn.execute(
                             "DELETE FROM settings WHERE key IN ('moltskin_plugin_dirs', 'widevine_cdm_mode', "
-                            "'widevine_cdm_path', 'agent_local_skill_sources')"
+                            "'widevine_cdm_path', 'agent_local_skill_sources', 'agent_mcp_servers')"
                         )
                     if conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='api_tokens'"

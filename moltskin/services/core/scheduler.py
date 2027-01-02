@@ -636,6 +636,8 @@ def _run_ai_agent_on_profile(
     prompt = cfg["agent_prompt"]
     if not prompt:
         raise ValueError("AI 智能体任务未填写指令内容")
+    if not perms["page_read"] and not perms["interact"] and not perms["publish"]:
+        raise PermissionError("定时 AI 任务未授予页面读取或交互权限，已拒绝执行")
 
     pid = profile["id"]
     was_running = profile.get("status") == "running"

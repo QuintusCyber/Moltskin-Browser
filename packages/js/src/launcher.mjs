@@ -26,6 +26,23 @@ const MACOS_LAPTOP_SCREEN_DIMS = new Set([
   "1512x982", "1680x1050", "1710x1112", "1728x1117", "1800x1169", "2048x1280",
 ]);
 const DESKTOP_ONLY_SCREEN_DIMS = new Set(["2560x1440", "3008x1692", "3840x2160"]);
+// GPU renderer traits used to infer desktop chassis at mainstream 1080p-class
+// displays. Laptop/mobile tokens always win over desktop discrete GPU tokens.
+const DESKTOP_GPU_LAPTOP_RE =
+  /\b(?:laptop|mobile|max-q)\b|\biris\s+xe\b|\buhd(?:\s+graphics)?\s+620\b|\bradeon\s+(?:rx\s+)?[0-9]{3,4}m\b|\bradeon\s+graphics\b/;
+const DESKTOP_GPU_DESKTOP_RE =
+  /\bgeforce\s+(?:rtx|gtx)\b|\bradeon\s+rx\b|\buhd(?:\s+graphics)?\s+(?:630|730|750|770)\b/;
+const SCREEN_DPR_RE = /^[0-9]+(?:\.[0-9]+)?$/;
+const DESKTOP_GPU_DPRS = [1, 1.25];
+const MEDIA_CHASSIS_PIN_FILE = ".moltskin-media-chassis.json";
+const PREEXISTING_PROFILE_MARKERS = [
+  "Local State",
+  path.join("Default", "Preferences"),
+  path.join("Default", "Network", "Cookies"),
+  path.join("Default", "Cookies"),
+  "moltskin-portable-cookies.enc",
+  "moltskin-pending-session-cookies.enc",
+];
 const WEBRTC_POLICIES = new Set(["standard", "proxy", "forward", "local", "disabled"]);
 const DEFAULT_GEOLOCATION_ACCURACY = 25.0;
 const GEOLOCATION_BLOCK_SWITCH = "--moltskin-block-geolocation";
@@ -42,6 +59,36 @@ function screenDimsToken(chromiumScreen) {
   return "";
 }
 
+function screenMetrics(chromiumScreen) {
+  if (!chromiumScreen) return { width: 0, height: 0, dpr: null };
+  const primary = String(chromiumScreen).split("|", 1)[0];
+  const atIdx = primary.indexOf("@");
+  const base = atIdx >= 0 ? primary.slice(0, atIdx) : primary;
+  const dprRaw = atIdx >= 0 ? primary.slice(atIdx + 1).trim() : "";
+  const parts = base.split("x");
+  if (parts.length < 2 || !/^[0-9]+$/.test(parts[0]) || !/^[0-9]+$/.test(parts[1])) {
+    return { width: 0, height: 0, dpr: null };
+  }
+  const width = Number.parseInt(parts[0], 10);
+  const height = Number.parseInt(parts[1], 10);
+  if (!SCREEN_DPR_RE.test(dprRaw)) return { width, height, dpr: null };
+  const dpr = Number.parseFloat(dprRaw);
+  return { width, height, dpr: Number.isFinite(dpr) ? dpr : null };
+}
+
+function isDesktopGpuScreen(chromiumScreen) {
+  const { width, height, dpr } = screenMetrics(chromiumScreen);
+  return width >= 1920 && height >= 1080 && dpr !== null && DESKTOP_GPU_DPRS.some((expected) => Math.abs(dpr - expected) < 1e-9);
+}
+
+function desktopGpuChassisTrait(chromiumWebgl) {
+  const normalized = String(chromiumWebgl || "").toLowerCase().replace(/\(r\)|\(tm\)/g, "");
+  if (!normalized) return "";
+  if (DESKTOP_GPU_LAPTOP_RE.test(normalized)) return "laptop";
+  if (DESKTOP_GPU_DESKTOP_RE.test(normalized)) return "desktop";
+  return "";
+}
+
 function resolveMediaDevicesArg(targetOs, crossOs, chromiumScreen, fp) {
   const hasNoise = Boolean(fp.canvas_noise_seed || fp.audio_noise_seed || fp.client_rects_noise_seed);
   if (!crossOs && !hasNoise) return "native";
@@ -52,7 +99,70 @@ function resolveMediaDevicesArg(targetOs, crossOs, chromiumScreen, fp) {
     if (MACOS_DESKTOP_SCREEN_DIMS.has(dims)) return "virtual:desktop";
     return "virtual:laptop";
   }
-  return DESKTOP_ONLY_SCREEN_DIMS.has(dims) ? "virtual:desktop" : "virtual:laptop";
+  if (DESKTOP_ONLY_SCREEN_DIMS.has(dims)) return "virtual:desktop";
+  const gpuTrait = desktopGpuChassisTrait(fp.chromium_webgl);
+  if (gpuTrait === "laptop") return "virtual:laptop";
+  if (gpuTrait === "desktop" && isDesktopGpuScreen(chromiumScreen)) return "virtual:desktop";
+  return "virtual:laptop";
+}
+
+function mediaChassisSignature(targetOs, chromiumScreen, chromiumWebgl) {
+  return `${targetOs || ""}|${chromiumScreen || ""}|${chromiumWebgl || ""}`;
+}
+
+function resolveProfileMediaDevicesArg(profileDir, targetOs, crossOs, chromiumScreen, fp) {
+  const hasNoise = Boolean(fp.canvas_noise_seed || fp.audio_noise_seed || fp.client_rects_noise_seed);
+  if (!crossOs && !hasNoise) return "native";
+  if (profileDir) {
+    const pinPath = path.join(profileDir, MEDIA_CHASSIS_PIN_FILE);
+    const sig = mediaChassisSignature(targetOs, chromiumScreen, fp.chromium_webgl);
+    try {
+      const lst = fs.existsSync(pinPath) ? fs.lstatSync(pinPath) : null;
+      if (lst && lst.isFile() && !lst.isSymbolicLink()) {
+        const parsed = JSON.parse(fs.readFileSync(pinPath, "utf8"));
+        if (
+          parsed &&
+          parsed.sig === sig &&
+          (parsed.chassis === "laptop" || parsed.chassis === "desktop" || parsed.chassis === "mobile")
+        ) {
+          return `virtual:${parsed.chassis}`;
+        }
+      } else if (
+        fs.existsSync(profileDir) &&
+        PREEXISTING_PROFILE_MARKERS.some((rel) => {
+          try {
+            return fs.statSync(path.join(profileDir, rel)).isFile();
+          } catch {
+            return false;
+          }
+        })
+      ) {
+        return resolveMediaDevicesArg(targetOs, crossOs, chromiumScreen, { ...fp, chromium_webgl: "" });
+      }
+    } catch {
+      // fall through to fresh inference
+    }
+  }
+  return resolveMediaDevicesArg(targetOs, crossOs, chromiumScreen, fp);
+}
+
+function persistProfileMediaChassisPin(profileDir, targetOs, chromiumScreen, chromiumWebgl, args) {
+  if (!profileDir) return;
+  const flag = args.find((a) => a.startsWith("--moltskin-media-devices=virtual:"));
+  if (!flag) return;
+  const chassis = flag.slice("--moltskin-media-devices=virtual:".length);
+  if (chassis !== "laptop" && chassis !== "desktop" && chassis !== "mobile") return;
+  try {
+    const dirStat = fs.lstatSync(profileDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
+    const pinPath = path.join(profileDir, MEDIA_CHASSIS_PIN_FILE);
+    const sig = mediaChassisSignature(targetOs, chromiumScreen, chromiumWebgl);
+    const tmpPath = `${pinPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify({ sig, chassis })}\n`, { mode: 0o600 });
+    fs.renameSync(tmpPath, pinPath);
+  } catch {
+    // non-fatal
+  }
 }
 
 function resolveCrossOsFontsDir(binary) {
@@ -520,7 +630,7 @@ function buildChromiumArgs(build, profileDir, fp, options, proxyServer) {
     args.push(`--moltskin-hardware-seed=${fp.hardware_seed}`);
   }
   if (fp.hardware_seed && caps.has("moltskin-media-devices")) {
-    args.push(`--moltskin-media-devices=${resolveMediaDevicesArg(targetOs, crossOs, fp.chromium_screen, fp)}`);
+    args.push(`--moltskin-media-devices=${resolveProfileMediaDevicesArg(profileDir, targetOs, crossOs, fp.chromium_screen, fp)}`);
   }
   if (fp.canvas_noise_seed && caps.has("moltskin-canvas-noise")) {
     args.push(`--moltskin-canvas-noise=${fp.canvas_noise_seed}`);
@@ -714,6 +824,13 @@ export async function launchBrowser(options = {}) {
       { ...options, _displayName: displayName },
       resolved.proxyServer,
     );
+    persistProfileMediaChassisPin(
+      profileDir,
+      String(fp.os_family || ""),
+      fp.chromium_screen,
+      fp.chromium_webgl,
+      args,
+    );
     const env = fp.browser_timezone ? { ...process.env, TZ: fp.browser_timezone } : process.env;
     // A previous run's port file can satisfy the readiness check before Chromium rewrites it.
     fs.rmSync(path.join(profileDir, "DevToolsActivePort"), { force: true });
@@ -759,4 +876,8 @@ export async function launchBrowser(options = {}) {
   }
 }
 
-export { buildChromiumArgs as _buildChromiumArgs, resolveProfileDir as _resolveProfileDir };
+export {
+  buildChromiumArgs as _buildChromiumArgs,
+  resolveMediaDevicesArg as _resolveMediaDevicesArg,
+  resolveProfileDir as _resolveProfileDir,
+};

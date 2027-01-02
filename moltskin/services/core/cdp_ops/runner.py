@@ -174,7 +174,7 @@ def run_sync(session: Any, steps: Generator[Any, Any, Any]) -> Any:
                 elif isinstance(effect, _RecvEvent):
                     response = session.recv_event(effect.timeout)
                 elif isinstance(effect, _ProfileDir):
-                    response = session.profile_dir
+                    response = getattr(session, "profile_dir", None)
                 else:
                     raise TypeError(f"Unsupported CDP effect: {effect!r}")
             except BaseException as exc:
@@ -211,7 +211,7 @@ async def run_async(session: Any, steps: Generator[Any, Any, Any]) -> Any:
                 elif isinstance(effect, _RecvEvent):
                     response = await session.recv_event(effect.timeout)
                 elif isinstance(effect, _ProfileDir):
-                    response = session.profile_dir
+                    response = getattr(session, "profile_dir", None)
                 else:
                     raise TypeError(f"Unsupported CDP effect: {effect!r}")
             except BaseException as exc:

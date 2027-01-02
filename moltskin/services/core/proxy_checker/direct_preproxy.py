@@ -24,17 +24,31 @@ _direct_warm_inflight = False
 
 
 def cached_direct_ip(*, max_age: float | None = None) -> dict[str, Any] | None:
-    """Return the freshest non-expired cached direct-IP probe result without any network I/O."""
+    """Return the freshest non-expired cached direct-IP probe result for the current system proxy without network I/O."""
     ttl = _DIRECT_CACHE_TTL_SEC if max_age is None else max(0.0, float(max_age))
+    cur_sys_proxy = _facade("_system_proxy_url", _system_proxy_url)() or ""
     now = time.monotonic()
     with _direct_cache_lock:
+        has_proxy_keyed = any("://" in k.partition("|")[2] for k in _direct_cache)
         best: tuple[float, dict[str, Any]] | None = None
-        for ts, item in _direct_cache.values():
+        for key, (ts, item) in _direct_cache.items():
+            if "_cached_sys_proxy" in item:
+                if str(item.get("_cached_sys_proxy") or "") != cur_sys_proxy:
+                    continue
+            else:
+                _, sep, suffix = key.partition("|")
+                if sep and "://" in suffix:
+                    if suffix != cur_sys_proxy:
+                        continue
+                elif has_proxy_keyed and cur_sys_proxy:
+                    continue
             is_ok = bool(item.get("ok")) or item.get("status") in ("ok", "slow")
             if (now - ts) < ttl and is_ok:
                 if best is None or ts > best[0]:
                     best = (ts, item)
-        return dict(best[1]) if best else None
+        if best is None:
+            return None
+        return {k: v for k, v in best[1].items() if k != "_cached_sys_proxy"}
 
 
 def has_fresh_direct_ip_failure(
@@ -177,9 +191,9 @@ def check_direct_ip(
                 age = now - ts
                 if item.get("status") == "failed":
                     if age < fail_ttl:
-                        return dict(item)
+                        return {k: v for k, v in item.items() if k != "_cached_sys_proxy"}
                 elif age < ttl:
-                    return dict(item)
+                    return {k: v for k, v in item.items() if k != "_cached_sys_proxy"}
 
     probe_urls = _facade("_probe_urls_for_channel", _probe_urls_for_channel)(chan)
     race_fn = _facade("_race_direct_probe_urls", _race_direct_probe_urls)
@@ -218,7 +232,10 @@ def check_direct_ip(
             "error": last_error or "无法探测本机公网出口 IP",
         }
         with _direct_cache_lock:
-            _direct_cache[cache_key] = (time.monotonic(), dict(failed_result))
+            _direct_cache[cache_key] = (
+                time.monotonic(),
+                {**failed_result, "_cached_sys_proxy": sys_proxy or ""},
+            )
         return failed_result
 
     if chan == "google":
@@ -230,7 +247,10 @@ def check_direct_ip(
     )
     with _direct_cache_lock:
         if result["status"] in ("ok", "slow"):
-            _direct_cache[cache_key] = (time.monotonic(), dict(result))
+            _direct_cache[cache_key] = (
+                time.monotonic(),
+                {**result, "_cached_sys_proxy": sys_proxy or ""},
+            )
     return result
 
 

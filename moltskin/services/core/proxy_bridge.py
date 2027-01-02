@@ -762,6 +762,9 @@ class ProxyBridge:
                     stream = await self._open_upstream_tcp_via(self.proxy, with_tls=with_tls, relay=relay)
                     self.used_relay = True
                     return stream
+                except ProxyAuthError:
+                    # Never swallow upstream auth failure or SSH Host Key rejection into silent direct fallback.
+                    raise
                 except ProxyBridgeError:
                     # System proxy may have been turned off mid-session; fall back to direct once.
                     self._prefer_relay_until = 0.0

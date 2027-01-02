@@ -424,55 +424,20 @@ def update_profile(profile_id: str, payload: ProfileUpdate, request: Request = N
             if key in ("group_id", "proxy_id") and value == "":
                 value = None
             fields[key] = value
-    if fields.get("proxy_id") and "webrtc_policy" not in provided and row["webrtc_policy"] == "standard":
-        fields["webrtc_policy"] = "proxy"
-    elif (
-        "proxy_id" in fields
-        and not fields["proxy_id"]
-        and row["proxy_id"]
-        and "webrtc_policy" not in provided
-        and row["webrtc_policy"] == "proxy"
-    ):
-        fields["webrtc_policy"] = "standard"
-    if (
-        fields.get("proxy_id")
-        and "geolocation" not in provided
-        and row["geolocation"] == "standard"
-        and profile_defaults.can_auto_geolocation(
-            chromium_version=str(fields.get("chromium_version", row["chromium_version"]) or "")
-        )
-    ):
-        fields["geolocation"] = "auto"
-    elif (
-        "proxy_id" in fields
-        and not fields["proxy_id"]
-        and row["proxy_id"]
-        and "geolocation" not in provided
-        and row["geolocation"] == "auto"
-        and profile_defaults.get_profile_defaults().get("geolocation", "standard") == "standard"
-    ):
-        fields["geolocation"] = "standard"
-    row_locale_auto = int(row["locale_auto"]) if "locale_auto" in row.keys() and row["locale_auto"] is not None else 1
     if "browser_timezone" in fields or "browser_language" in fields:
         next_tz = fields.get("browser_timezone", row["browser_timezone"]) or ""
         next_lang = fields.get("browser_language", row["browser_language"]) or ""
         fields["locale_auto"] = 1 if (not next_tz and not next_lang) else 0
-    elif "proxy_id" in fields and fields["proxy_id"] != row["proxy_id"] and row_locale_auto == 1:
-        if fields["proxy_id"]:
-            with db.session() as conn:
-                p_geo = conn.execute("SELECT timezone, country, exit_ip FROM proxies WHERE id=?", (fields["proxy_id"],)).fetchone()
-            if p_geo is not None:
-                px_lang, px_tz = profile_defaults.resolve_ip_locale(
-                    proxy_country=p_geo["country"] or "",
-                    proxy_timezone=p_geo["timezone"] or "",
-                    proxy_exit_ip=p_geo["exit_ip"] or "",
-                    allow_cached_direct_ip=False,
-                )
-                fields["browser_timezone"] = px_tz
-                fields["browser_language"] = px_lang
-        else:
-            fields["browser_timezone"] = ""
-            fields["browser_language"] = ""
+    if "proxy_id" in fields:
+        with db.session() as conn:
+            synced = profile_defaults.sync_proxy_bound_update_fields(
+                conn,
+                row,
+                next_proxy_id=fields["proxy_id"],
+                explicit_fields=(provided.keys() | fields.keys()) - {"proxy_id"},
+                next_chromium_version=fields.get("chromium_version"),
+            )
+        fields.update(synced)
     runtime_changed = bool(fields.keys() & _RUNTIME_FIELDS)
     if runtime_changed or payload.fingerprint:
         _check_merged_window(row, fields, payload.fingerprint)

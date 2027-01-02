@@ -40,6 +40,8 @@ def op_browser_update(
     allowed_profile_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Create a profile (when ``id``/``ids`` omitted) or update existing profile(s)."""
+    from .. import profile_defaults
+
     body = payload if isinstance(payload, dict) else {}
     ts = db.now()
 
@@ -123,8 +125,6 @@ def op_browser_update(
             eff_lang = str(fp_updates.get("browser_language") or (geoip.locale_for_country(px_country) or "" if px_country else ""))
             eff_locale_auto = int(fp_updates.get("locale_auto", 0 if ("browser_language" in fp_updates or "browser_timezone" in fp_updates) else 1))
             startup_urls = urls or []
-
-            from .. import profile_defaults
 
             matched_kernel = (
                 str(preset.get("matched_chromium_version") or "")
@@ -250,6 +250,14 @@ def op_browser_update(
                 if row["status"] == "running":
                     return _err("窗口正在运行，无法直接写入 Cookie（请先关闭窗口）")
 
+        touches_proxy = any(
+            k in body for k in ("proxyType", "host", "port", "proxyUserName", "proxyPassword")
+        )
+        if touches_proxy or fp_updates or fp_hints.get("ua_versions"):
+            for row in resolved_rows:
+                if row["status"] == "running":
+                    return _err("窗口正在运行，无法修改代理或指纹配置（请先关闭窗口）")
+
         per_row_fp: dict[str, dict[str, Any]] = {}
         if fp_updates or fp_hints.get("ua_versions"):
             for row in resolved_rows:
@@ -315,9 +323,18 @@ def op_browser_update(
             if group_touched:
                 sets.append("group_id=?")
                 params.append(group_id)
+            row_fp_map = dict(per_row_fp.get(pid, {}))
             if should_update_proxy:
                 sets.append("proxy_id=?")
                 params.append(proxy_id)
+                for sync_col, sync_val in profile_defaults.sync_proxy_bound_update_fields(
+                    conn,
+                    row,
+                    next_proxy_id=proxy_id,
+                    explicit_fields=row_fp_map.keys(),
+                    next_chromium_version=row_fp_map.get("chromium_version"),
+                ).items():
+                    row_fp_map[sync_col] = sync_val
             if "userName" in body:
                 sets.append("account_username=?")
                 params.append(str(body.get("userName") or "").strip()[:160])
@@ -332,7 +349,7 @@ def op_browser_update(
                 params.append(json.dumps(urls, ensure_ascii=False))
                 sets.append("startup_page=?")
                 params.append("custom" if urls else "default")
-            for col_name, col_val in per_row_fp.get(pid, {}).items():
+            for col_name, col_val in row_fp_map.items():
                 sets.append(f"{col_name}=?")
                 params.append(col_val)
 

@@ -234,6 +234,75 @@ def normalize_new_profile_policies(
     }
 
 
+def sync_proxy_bound_update_fields(
+    conn: Any,
+    row: Any,
+    *,
+    next_proxy_id: str | None,
+    explicit_fields: Iterable[str] = (),
+    next_chromium_version: str | None = None,
+) -> dict[str, Any]:
+    """Return coupled WebRTC, Geolocation, and auto-locale updates when ``proxy_id`` changes."""
+    explicit = set(explicit_fields)
+    row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+    prev_proxy_id = row["proxy_id"] if "proxy_id" in row_keys else None
+    out: dict[str, Any] = {}
+
+    if next_proxy_id and "webrtc_policy" not in explicit and row["webrtc_policy"] == "standard":
+        out["webrtc_policy"] = "proxy"
+    elif (
+        not next_proxy_id
+        and prev_proxy_id
+        and "webrtc_policy" not in explicit
+        and row["webrtc_policy"] == "proxy"
+    ):
+        out["webrtc_policy"] = "standard"
+
+    eff_ver = str((next_chromium_version if next_chromium_version is not None else row["chromium_version"]) or "")
+    if (
+        next_proxy_id
+        and "geolocation" not in explicit
+        and row["geolocation"] == "standard"
+        and can_auto_geolocation(chromium_version=eff_ver)
+    ):
+        out["geolocation"] = "auto"
+    elif (
+        not next_proxy_id
+        and prev_proxy_id
+        and "geolocation" not in explicit
+        and row["geolocation"] == "auto"
+        and get_profile_defaults().get("geolocation", "standard") == "standard"
+    ):
+        out["geolocation"] = "standard"
+
+    row_locale_auto = int(row["locale_auto"]) if "locale_auto" in row_keys and row["locale_auto"] is not None else 1
+    if (
+        next_proxy_id != prev_proxy_id
+        and row_locale_auto == 1
+        and "browser_timezone" not in explicit
+        and "browser_language" not in explicit
+    ):
+        if next_proxy_id and conn is not None:
+            p_geo = conn.execute(
+                "SELECT timezone, country, exit_ip FROM proxies WHERE id=?",
+                (next_proxy_id,),
+            ).fetchone()
+            if p_geo is not None:
+                px_lang, px_tz = resolve_ip_locale(
+                    proxy_country=p_geo["country"] or "",
+                    proxy_timezone=p_geo["timezone"] or "",
+                    proxy_exit_ip=p_geo["exit_ip"] or "",
+                    allow_cached_direct_ip=False,
+                )
+                out["browser_timezone"] = px_tz
+                out["browser_language"] = px_lang
+        elif not next_proxy_id:
+            out["browser_timezone"] = ""
+            out["browser_language"] = ""
+
+    return out
+
+
 _RANDOM_HW_REQUIRED_CAPS = frozenset({
     chromium_native.PLATFORM_CAPABILITY,
     chromium_native.WEBGL_INFO_CAPABILITY,

@@ -343,7 +343,7 @@ class _PagesMixin:
         self,
         profile_id: str,
         *,
-        accept: bool = True,
+        accept: bool = False,
         prompt_text: str = "",
         target_id: str = "",
     ) -> dict[str, Any]:

@@ -9,7 +9,13 @@ import time
 from typing import Any
 
 from .. import cdp_dialogs, frame_controls
-from ..cdp_common import CDPError, _navigation_attempt, _resolve_target_iife
+from ..cdp_common import (
+    CDPError,
+    _navigation_attempt,
+    _resolve_target_iife,
+    forget_active_target,
+    remember_active_target,
+)
 from .runner import (
     attach_page,
     call,
@@ -29,21 +35,31 @@ def list_pages_op():
 
 
 def new_page_op(url: str = "about:blank", *, background: bool = False):
+    pdir = yield profile_dir()
     params: dict[str, Any] = {"url": url or "about:blank"}
     if background:
         params["background"] = True
     created = yield call("Target.createTarget", params)
-    return {"target_id": created["targetId"], "url": url or "about:blank"}
+    tid = str(created["targetId"])
+    if not background and pdir:
+        remember_active_target(pdir, tid)
+    return {"target_id": tid, "url": url or "about:blank"}
 
 
 def close_page_op(target_id: str):
+    pdir = yield profile_dir()
     res = yield call("Target.closeTarget", {"targetId": target_id})
+    if pdir:
+        forget_active_target(pdir, target_id)
     return {"target_id": target_id, "closed": bool(res.get("success", True))}
 
 
 def activate_page_op(target_id: str = ""):
+    pdir = yield profile_dir()
     target = yield resolve_page_target(target_id)
     yield call("Target.activateTarget", {"targetId": target["target_id"]})
+    if pdir:
+        remember_active_target(pdir, str(target["target_id"]))
     return {"target_id": target["target_id"], "activated": True, "url": target.get("url", "")}
 
 
@@ -371,27 +387,26 @@ def navigate_history_op(
     }
 
 
-def handle_dialog_op(*, accept: bool = True, prompt_text: str = "", target_id: str = ""):
+def handle_dialog_op(*, accept: bool = False, prompt_text: str = "", target_id: str = ""):
     pdir = yield profile_dir()
     resolved_tid = str(target_id or "").strip()
-    if pdir and cdp_dialogs.has_watcher(pdir):
-        if not resolved_tid:
-            resolved_tid = cdp_dialogs.first_pending_target(pdir)
-        if not resolved_tid:
-            try:
-                target = yield resolve_page_target("", create_if_empty=False)
-                resolved_tid = str(target.get("target_id") or "")
-            except CDPError:
-                resolved_tid = ""
-        if resolved_tid:
-            handled = cdp_dialogs.handle_pending(
-                pdir,
-                resolved_tid,
-                accept=bool(accept),
-                prompt_text=str(prompt_text or ""),
-            )
-            if handled is not None:
-                return handled
+    if not resolved_tid:
+        # Always scope omitted target_id to the current primary/active page target;
+        # never reach across into an unrelated background tab's pending dialog (Issue #422).
+        try:
+            target = yield resolve_page_target("", create_if_empty=False)
+            resolved_tid = str((target or {}).get("target_id") or "")
+        except CDPError:
+            resolved_tid = ""
+    if pdir and resolved_tid and cdp_dialogs.has_watcher(pdir):
+        handled = cdp_dialogs.handle_pending(
+            pdir,
+            resolved_tid,
+            accept=bool(accept),
+            prompt_text=str(prompt_text or ""),
+        )
+        if handled is not None:
+            return handled
     # Never activate=True here: Emulation.setFocusEmulationEnabled hangs on a frozen renderer
     # when a modal dialog is already blocking the main thread (Issue #386).
     sid, target = yield attach_page(resolved_tid or target_id, activate=False)

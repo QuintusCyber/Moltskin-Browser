@@ -57,9 +57,8 @@ def test_handle_dialog_op_routes_through_persistent_watcher(tmp_path: Path, monk
     handled_calls: list[tuple[Path, str, bool, str]] = []
 
     monkeypatch.setattr(cdp_dialogs, "has_watcher", lambda pdir: True)
-    monkeypatch.setattr(cdp_dialogs, "first_pending_target", lambda pdir: "tab_async")
 
-    def _fake_handle_pending(pdir, tid, *, accept=True, prompt_text=""):
+    def _fake_handle_pending(pdir, tid, *, accept=False, prompt_text=""):
         handled_calls.append((Path(pdir), tid, accept, prompt_text))
         return {
             "target_id": tid,
@@ -73,12 +72,15 @@ def test_handle_dialog_op_routes_through_persistent_watcher(tmp_path: Path, monk
     class _FailIfAttachedSess:
         profile_dir = tmp_path
 
+        def resolve_page_target(self, target_id: str = "", *, create_if_empty: bool = True):
+            return {"target_id": target_id or "tab_async"}
+
         def attach_page(self, *_a, **_kw):
             raise AssertionError("should not open a new page session when persistent watcher handled dialog")
 
     res = runner.run_sync(
         _FailIfAttachedSess(),
-        cdp_ops.handle_dialog_op(accept=False, prompt_text=""),
+        cdp_ops.handle_dialog_op(prompt_text=""),
     )
     assert handled_calls == [(tmp_path, "tab_async", False, "")]
     assert res["handled"] is True

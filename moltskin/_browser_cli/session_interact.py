@@ -314,7 +314,7 @@ class _SessionInteractMixin:
         self._record_action_outcome(res)
         return res
 
-    def handle_dialog(self, *, accept: bool = True, prompt_text: str = "") -> dict[str, Any]:
+    def handle_dialog(self, *, accept: bool = False, prompt_text: str = "") -> dict[str, Any]:
         pid = self._require_profile()
         return self.client.handle_dialog(pid, accept=accept, prompt_text=prompt_text, target_id=self.active_target_id)
 

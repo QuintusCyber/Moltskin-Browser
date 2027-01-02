@@ -29,7 +29,7 @@ _REAL_EXPORT_LIVE_COOKIES = cdp.export_live_cookies
 _REAL_CLOSE_BROWSER = cdp.close_browser
 
 SESSION_QUERY = (
-    "SELECT s.*, p.engine, p.user_data_dir FROM sessions s "
+    "SELECT s.*, p.engine, p.user_data_dir, p.startup_page FROM sessions s "
     "JOIN profiles p ON p.id=s.profile_id "
 )
 
@@ -344,6 +344,7 @@ def _save_portable_snapshot(
     cdp_deadline: float | None = None,
     endpoint_timeout: float | None = None,
     cdp_state: dict[str, bool] | None = None,
+    flush_unloads: bool = False,
 ) -> bool:
     # Never overwrite the portable snapshot or drop pending cookies while an earlier
     # launch's cookie injection failed or only partially succeeded (Issue #32).
@@ -360,7 +361,12 @@ def _save_portable_snapshot(
             if is_real_export:
                 attempt_timeout = 5.0 if cdp_deadline is None else max(0.2, min(5.0, cdp_deadline - time.monotonic()))
                 ep_t = None if endpoint_timeout is None else min(attempt_timeout, endpoint_timeout)
-                live = cdp.export_live_cookies(profile_dir, timeout=attempt_timeout, endpoint_timeout=ep_t)
+                live = cdp.export_live_cookies(
+                    profile_dir,
+                    timeout=attempt_timeout,
+                    endpoint_timeout=ep_t,
+                    flush_unloads=flush_unloads,
+                )
             else:
                 live = cdp.export_live_cookies(profile_dir)
             persistent = [item for item in live if item["expires"] != -1]
@@ -426,13 +432,16 @@ def stop(session_id: str, actor: str = "local", *, retry_snapshot: bool = False)
         cdp_deadline = time.monotonic() + (6.0 if retry_snapshot else 3.5)
         ep_timeout = 2.0 if was_starting else 0.25
         cdp_state = {"available": True}
-        if save_snapshot(
-            profile_dir,
-            retry=retry_snapshot,
-            cdp_deadline=cdp_deadline,
-            endpoint_timeout=ep_timeout,
-            cdp_state=cdp_state,
-        ):
+        startup_mode = str(session["startup_page"] or "") if "startup_page" in session.keys() else ""
+        snap_kwargs: dict[str, Any] = {
+            "retry": retry_snapshot,
+            "cdp_deadline": cdp_deadline,
+            "endpoint_timeout": ep_timeout,
+            "cdp_state": cdp_state,
+        }
+        if save_snapshot is _save_portable_snapshot and startup_mode != "restore":
+            snap_kwargs["flush_unloads"] = True
+        if save_snapshot(profile_dir, **snap_kwargs):
             snapshot_saved = True
             with db.session() as conn:
                 conn.execute("UPDATE session_runtime SET snapshot_pending=0 WHERE session_id=?", (session_id,))

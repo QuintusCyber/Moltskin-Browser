@@ -237,7 +237,9 @@ def test_panel_stop_80ms_pagehide_flush_race_heals_on_both_dpapi_and_keychain(sy
     cookies.save_portable_chromium_cookies(pdir, [c_sid, c_ga])
     snap_utc = cookies._unix_to_chromium_utc((pdir / cookies.CHROMIUM_PORTABLE_FILENAME).stat().st_mtime)
 
-    # Write undecryptable Keychain blobs (X'9988') with `last_update_utc` 80ms AFTER snapshot mtime
+    # Write undecryptable Keychain blobs (X'9988') with `last_update_utc` 80ms AFTER snapshot mtime:
+    # per Issue #421, mtime alignment must REFUSE to mask an unverified/undecryptable post-snapshot write,
+    # and only align when the row's decrypted value & attributes match the exported snapshot byte-for-byte.
     db_path = pdir / "Default" / "Network" / "Cookies"
     db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     exp_utc = cookies._unix_to_chromium_utc(exp)
@@ -255,11 +257,24 @@ def test_panel_stop_80ms_pagehide_flush_race_heals_on_both_dpapi_and_keychain(sy
             )
         conn.commit()
 
-    # Before post-stop alignment, strict read fails with the exact 80ms error
+    assert cookies.align_portable_mtime_after_confirmed_stop(pdir, stop_started_utc=stop_started_utc) is False
     with pytest.raises(cookies.CookieSnapshotError, match="未确认的持久化更改"):
         cookies.read_cookies(pdir, strict=True)
 
-    # `align_portable_mtime_after_confirmed_stop` aligns mtime within the bounded stop() window
+    # When offline decryption verifies the exact exported value & attributes, mtime alignment succeeds safely.
+    aes_key = _seed_dpapi_profile_key(monkeypatch, pdir)
+    _write_encrypted_sqlite_cookies(
+        pdir,
+        aes_key,
+        [
+            (".gemini.google.com", "__Secure-1PSID", "tok_panel", snap_utc - 100_000),
+            (".gemini.google.com", "_ga_WC57KJ50ZZ", "GS1.1.1", snap_utc + 80_000),
+        ],
+    )
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("UPDATE cookies SET expires_utc=? WHERE host_key='.gemini.google.com'", (exp_utc,))
+        conn.execute("UPDATE cookies SET is_httponly=0 WHERE name='_ga_WC57KJ50ZZ'")
+        conn.commit()
     assert cookies.align_portable_mtime_after_confirmed_stop(pdir, stop_started_utc=stop_started_utc) is True
     assert len(cookies.read_cookies(pdir, strict=True)) == 2
     assert team_sync.push_profile(pid)["revision"] == 1

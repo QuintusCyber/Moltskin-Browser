@@ -342,16 +342,22 @@ def click_page(
 @mcp.tool(annotations=_WRITE)
 def handle_dialog(
     profile_id: str = "",
-    accept: bool = True,
+    accept: bool = False,
     prompt_text: str = "",
     target_id: str = "",
 ) -> dict[str, Any]:
-    """Accept or dismiss an currently open JS alert / confirm / prompt dialog."""
-    _, data = _request_for_profile(
+    """Accept or dismiss a currently open JS alert / confirm / prompt dialog on the active tab (defaults to safe dismiss)."""
+    pid = _resolve_profile_id(profile_id)
+    eff_tid = str(target_id or "").strip()
+    if not eff_tid:
+        with _REF_LOCK:
+            eff_tid = _MCP_LAST_TARGET.get(pid, "")
+    _, data = _request_resolved_profile(
         profile_id,
+        pid,
         "POST",
         "/pages/dialog",
-        json={"accept": accept, "prompt_text": prompt_text, "target_id": target_id},
+        json={"accept": accept, "prompt_text": prompt_text, "target_id": eff_tid},
     )
     return data
 
@@ -695,7 +701,7 @@ def run_browser_steps(
     - `press`: `{key, dialog?, prompt_text?}`
     - `wait_for`: `{target/selector?, text?, url_contains?, state?='visible', timeout?=15}`
     - `upload`: `{files: [...], target/selector?="input[type='file']"}`
-    - `handle_dialog`: `{accept?=True, prompt_text?=''}`
+    - `handle_dialog`: `{accept?=False, prompt_text?=''}`
     - `go_back` | `go_forward` | `reload`
     - `sleep`: `{seconds: 0.1..10}`
     """
@@ -840,7 +846,7 @@ def run_browser_steps(
             elif act == "handle_dialog":
                 res = handle_dialog(
                     profile_id=pid,
-                    accept=bool(step.get("accept", True)),
+                    accept=bool(step.get("accept", False)),
                     prompt_text=str(step.get("prompt_text") or ""),
                     target_id=str(step.get("target_id") or cur_tid),
                 )

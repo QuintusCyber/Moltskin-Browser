@@ -23,7 +23,7 @@ import time
 from typing import Any
 
 from . import cdp as sync_cdp
-from . import cdp_dialogs, cdp_ops
+from . import cdp_common, cdp_dialogs, cdp_ops
 from .cdp_common import (
     CDPError,
     _InputDialogs,
@@ -444,6 +444,12 @@ class AsyncCDPBrowserSession:
                     return p
             raise CDPError("TARGET_NOT_FOUND", f"未找到标签页 {target_id}", 404)
         if pages:
+            pref_tid = cdp_common.preferred_active_target(getattr(self, "profile_dir", None))
+            if pref_tid:
+                for p in pages:
+                    if p["target_id"] == pref_tid:
+                        return p
+                cdp_common.forget_active_target(getattr(self, "profile_dir", None), pref_tid)
             for p in pages:
                 if (
                     "/workbench/" not in p["url"]
@@ -460,6 +466,8 @@ class AsyncCDPBrowserSession:
     async def attach_page(self, target_id: str = "", *, activate: bool = False) -> tuple[str, dict[str, Any]]:
         target = await self.resolve_page_target(target_id)
         tid = target["target_id"]
+        if activate and target_id:
+            cdp_common.remember_active_target(getattr(self, "profile_dir", None), tid)
         is_real_ws = isinstance(getattr(self, "_ws", None), _AsyncLoopbackWebSocket)
         if is_real_ws:
             pending = await asyncio.to_thread(cdp_dialogs.pending_dialog, self.profile_dir, tid)
@@ -921,7 +929,7 @@ async def type_focused(
 async def handle_dialog(
     profile_dir: str | Path,
     *,
-    accept: bool = True,
+    accept: bool = False,
     prompt_text: str = "",
     target_id: str = "",
 ) -> dict[str, Any]:

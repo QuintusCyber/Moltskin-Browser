@@ -19,7 +19,7 @@ import struct
 import time
 from typing import Any
 
-from . import cdp_dialogs, cdp_ops
+from . import cdp_common, cdp_dialogs, cdp_ops
 
 from .cdp_common import (  # noqa: F401
     _InputDialogs,
@@ -433,6 +433,12 @@ class CDPBrowserSession:
                     return p
             raise CDPError("TARGET_NOT_FOUND", f"未找到标签页 {target_id}", 404)
         if pages:
+            pref_tid = cdp_common.preferred_active_target(getattr(self, "profile_dir", None))
+            if pref_tid:
+                for p in pages:
+                    if p["target_id"] == pref_tid:
+                        return p
+                cdp_common.forget_active_target(getattr(self, "profile_dir", None), pref_tid)
             # Prefer a non-workbench, non-internal user page if available; otherwise return the first tab.
             for p in pages:
                 if (
@@ -451,6 +457,8 @@ class CDPBrowserSession:
     def attach_page(self, target_id: str = "", *, activate: bool = False) -> tuple[str, dict[str, Any]]:
         target = self.resolve_page_target(target_id)
         tid = target["target_id"]
+        if activate and target_id:
+            cdp_common.remember_active_target(getattr(self, "profile_dir", None), tid)
         is_real_ws = isinstance(getattr(self, "_ws", None), _LoopbackWebSocket)
         if is_real_ws:
             pending = cdp_dialogs.pending_dialog(self.profile_dir, tid)
@@ -938,7 +946,7 @@ def type_focused(
 def handle_dialog(
     profile_dir: str | Path,
     *,
-    accept: bool = True,
+    accept: bool = False,
     prompt_text: str = "",
     target_id: str = "",
 ) -> dict[str, Any]:
@@ -1175,14 +1183,74 @@ def minimize_browser_window(profile_dir: str | Path) -> bool:
         return False
 
 
+def _flush_page_unloads_for_shutdown(cdp_sess: CDPBrowserSession, *, budget_sec: float = 0.45) -> None:
+    """Close open http(s) page targets against an about:blank anchor tab so ``pagehide`` /
+    ``visibilitychange`` / ``unload`` cookie writes settle into ``CookieMonster`` before
+    ``Storage.getCookies`` runs during graceful ``stop()`` (Issue #421).
+    """
+    try:
+        targets = cdp_sess.call("Target.getTargets").get("targetInfos") or []
+    except Exception:
+        return
+    web_tids: list[str] = []
+    has_blank_anchor = False
+    for info in targets:
+        if not isinstance(info, dict) or info.get("type") != "page":
+            continue
+        tid = str(info.get("targetId") or "")
+        url = str(info.get("url") or "")
+        if not tid:
+            continue
+        if url.startswith(("http://", "https://")):
+            web_tids.append(tid)
+        elif url in ("about:blank", "chrome://newtab/", ""):
+            has_blank_anchor = True
+    if not web_tids:
+        return
+    if not has_blank_anchor:
+        try:
+            created = cdp_sess.call("Target.createTarget", {"url": "about:blank", "background": True})
+            has_blank_anchor = bool(isinstance(created, dict) and created.get("targetId"))
+        except Exception:
+            return
+    if not has_blank_anchor:
+        return
+    closed_any = False
+    for tid in web_tids:
+        try:
+            cdp_sess.call("Target.closeTarget", {"targetId": tid})
+            closed_any = True
+        except Exception:
+            pass
+    if not closed_any:
+        return
+    pending_tids = set(web_tids)
+    deadline = time.monotonic() + max(0.05, min(float(budget_sec), 0.8))
+    while time.monotonic() < deadline and pending_tids:
+        time.sleep(0.02)
+        try:
+            cur_infos = cdp_sess.call("Target.getTargets").get("targetInfos") or []
+            live = {
+                str(i.get("targetId") or "")
+                for i in cur_infos
+                if isinstance(i, dict) and i.get("type") == "page"
+            }
+            pending_tids &= live
+        except Exception:
+            break
+
+
 def export_live_cookies(
     profile_dir: str | Path,
     *,
     timeout: float = 5.0,
     endpoint_timeout: float | None = None,
+    flush_unloads: bool = False,
 ) -> list[dict[str, Any]]:
     """Read all decrypted cookies from the running Chromium instance via Storage.getCookies."""
     with CDPBrowserSession(profile_dir, timeout=timeout, endpoint_timeout=endpoint_timeout) as cdp:
+        if flush_unloads:
+            _flush_page_unloads_for_shutdown(cdp, budget_sec=min(0.45, max(0.1, float(timeout) * 0.25)))
         raw_cookies = cdp.call("Storage.getCookies").get("cookies")
     if not isinstance(raw_cookies, list):
         raise CDPError("INCOMPLETE_SNAPSHOT", "浏览器未返回完整的 Cookie 列表", 409)

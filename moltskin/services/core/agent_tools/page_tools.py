@@ -477,7 +477,7 @@ def _tool_press_key(args: dict[str, Any]) -> dict[str, Any]:
 def _tool_handle_dialog(args: dict[str, Any]) -> dict[str, Any]:
     pid = str(args["profile_id"])
     pdir = _hook("_running_profile_dir", _running_profile_dir)(pid)
-    accept = coerce_bool(args.get("accept"), True)
+    accept = coerce_bool(args.get("accept"), False)
     prompt_text = str(args.get("prompt_text") or "")
     target_id = _effective_target_id(pid, args)
     res = cdp.handle_dialog(pdir, accept=accept, prompt_text=prompt_text, target_id=target_id)

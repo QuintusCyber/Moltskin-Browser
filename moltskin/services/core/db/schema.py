@@ -342,6 +342,7 @@ CREATE TABLE IF NOT EXISTS agent_threads (
   scope_profiles  TEXT NOT NULL DEFAULT '[]',
   messages_json   TEXT NOT NULL DEFAULT '[]',
   ui_events_json  TEXT NOT NULL DEFAULT '[]',
+  pending_confirm_json TEXT NOT NULL DEFAULT '',
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL
 );

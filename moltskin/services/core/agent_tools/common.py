@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import json
 from pathlib import Path
 import re
 from typing import Any, Iterator
@@ -13,6 +14,34 @@ from .. import cdp, config, db, launcher
 from ..agent_providers import AgentError, active_provider_base_url
 
 _ACTIVE_TOOL_CTX: ContextVar[dict[str, Any] | None] = ContextVar("moltskin_agent_tool_ctx", default=None)
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.S | re.I)
+
+
+def parse_tool_args_object(raw_args: Any) -> tuple[dict[str, Any], str]:
+    """Parse tool arguments JSON, unwrapping markdown code fences and double-encoded JSON strings."""
+    if isinstance(raw_args, dict):
+        return dict(raw_args), ""
+    if raw_args is None:
+        return {}, ""
+    if not isinstance(raw_args, str):
+        return {}, f"工具参数必须为 JSON 对象，实际收到 {type(raw_args).__name__}"
+    text = raw_args.strip()
+    if not text:
+        return {}, ""
+    m_fence = _CODE_FENCE_RE.match(text)
+    if m_fence:
+        text = m_fence.group(1).strip()
+    try:
+        parsed: Any = json.loads(text)
+        if isinstance(parsed, str):
+            inner = parsed.strip()
+            if inner.startswith("{") and inner.endswith("}"):
+                parsed = json.loads(inner)
+        if not isinstance(parsed, dict):
+            return {}, f"工具参数必须为 JSON 对象，实际收到 {type(parsed).__name__}"
+        return parsed, ""
+    except Exception as exc:  # noqa: BLE001
+        return {}, f"工具参数 JSON 解析失败：{exc}（请重新输出合法完整的 JSON 参数）"
 
 _TRUE_STRINGS = frozenset({"true", "1", "yes", "on", "y"})
 _FALSE_STRINGS = frozenset({"false", "0", "no", "off", "n", "", "none", "null"})

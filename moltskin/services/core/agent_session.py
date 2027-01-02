@@ -32,10 +32,14 @@ from .agent_tools import (
     _capture_preview_jpeg,
     _filter_calls_by_selected_profiles,
     _needs_confirmation,
+    bind_active_tool_context,
     clear_ephemeral_autofill,
     is_local_llm_url,
+    resolve_profile_ref,
 )
-from .agent_tools.common import _hook
+from .agent_tools.common import _hook, parse_tool_args_object
+
+AGENT_RUN_MODES = ("safe", *AGENT_MODES)
 
 def _sse(data: dict[str, Any]) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -45,7 +49,7 @@ def _sse(data: dict[str, Any]) -> str:
 @dataclass
 class PendingConfirmation:
     confirm_id: str
-    confirm_kind: str  # "account" | "publish" | "picker"
+    confirm_kind: str  # "account" | "publish" | "picker" | "takeover"
     mode: str
     model: str
     remaining_calls: list[dict[str, Any]]
@@ -58,6 +62,82 @@ class PendingConfirmation:
     default_id: str = ""
     round_num: int = 0
     max_rounds: int = DEFAULT_MAX_TOOL_ROUNDS
+
+
+def serialize_pending_confirmation(pending: PendingConfirmation | None) -> str:
+    if pending is None:
+        return ""
+    return json.dumps(
+        {
+            "confirm_id": pending.confirm_id,
+            "confirm_kind": pending.confirm_kind,
+            "mode": pending.mode,
+            "model": pending.model,
+            "remaining_calls": pending.remaining_calls,
+            "profile": pending.profile,
+            "profiles": pending.profiles,
+            "actions": pending.actions,
+            "question": pending.question,
+            "allow_multiple": pending.allow_multiple,
+            "editable_drafts": pending.editable_drafts,
+            "default_id": pending.default_id,
+            "round_num": pending.round_num,
+            "max_rounds": pending.max_rounds,
+        },
+        ensure_ascii=False,
+    )
+
+
+def deserialize_pending_confirmation(raw: str | None) -> PendingConfirmation | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict) or not str(data.get("confirm_id") or "").strip():
+        return None
+    return PendingConfirmation(
+        confirm_id=str(data["confirm_id"]),
+        confirm_kind=str(data.get("confirm_kind") or "account"),
+        mode=str(data.get("mode") or "confirm_account"),
+        model=str(data.get("model") or ""),
+        remaining_calls=data["remaining_calls"] if isinstance(data.get("remaining_calls"), list) else [],
+        profile=data["profile"] if isinstance(data.get("profile"), dict) else None,
+        profiles=data["profiles"] if isinstance(data.get("profiles"), list) else [],
+        actions=data["actions"] if isinstance(data.get("actions"), list) else [],
+        question=str(data.get("question") or ""),
+        allow_multiple=bool(data.get("allow_multiple", True)),
+        editable_drafts=data["editable_drafts"] if isinstance(data.get("editable_drafts"), list) else [],
+        default_id=str(data.get("default_id") or ""),
+        round_num=int(data.get("round_num") or 0),
+        max_rounds=int(data.get("max_rounds") or DEFAULT_MAX_TOOL_ROUNDS),
+    )
+
+
+def pending_confirmation_to_ui_event(pending: PendingConfirmation | None) -> dict[str, Any] | None:
+    if pending is None or not pending.confirm_id:
+        return None
+    ev: dict[str, Any] = {
+        "type": "confirm_required",
+        "confirm_id": pending.confirm_id,
+        "confirm_kind": pending.confirm_kind,
+        "profile": pending.profile,
+        "profiles": pending.profiles,
+        "actions": pending.actions,
+        "editable_drafts": pending.editable_drafts,
+    }
+    if pending.question:
+        ev["question"] = pending.question
+        if pending.confirm_kind == "takeover":
+            parts = pending.question.split("\n", 1)
+            ev["reason"] = parts[0]
+            if len(parts) > 1:
+                ev["instructions"] = parts[1]
+    if pending.confirm_kind == "picker":
+        ev["allow_multiple"] = pending.allow_multiple
+    return ev
 
 
 @dataclass
@@ -160,13 +240,20 @@ class _AgentSessionMixin:
                     ui_evs = json.loads(row["ui_events_json"] or "[]")
                 except Exception:  # noqa: BLE001
                     ui_evs = []
+                raw_pending = row["pending_confirm_json"] if "pending_confirm_json" in row.keys() else ""
+                restored_pending = deserialize_pending_confirmation(raw_pending)
                 hydrated = AgentSession(
                     session_id=row["id"],
                     title=row["title"] or "新对话",
                     title_custom=bool(row["title_custom"]) if "title_custom" in row.keys() else False,
                     pinned_profile_ids=scope if isinstance(scope, list) else [],
-                    messages=_sanitize_tool_call_history(msgs) if isinstance(msgs, list) else [],
+                    messages=(
+                        msgs
+                        if (restored_pending is not None and isinstance(msgs, list))
+                        else (_sanitize_tool_call_history(msgs) if isinstance(msgs, list) else [])
+                    ),
                     ui_events=ui_evs if isinstance(ui_evs, list) else [],
+                    pending=restored_pending,
                     created_at=row["created_at"],
                 )
                 with self._lock:
@@ -217,18 +304,20 @@ class _AgentSessionMixin:
             trimmed_msgs = _sanitize_tool_call_history(trimmed_msgs)
         # Provider-specific reasoning and signatures stay in the live session.
         trimmed_msgs = [{k: v for k, v in m.items() if k not in LIVE_FIELDS} for m in trimmed_msgs]
+        pending_json = serialize_pending_confirmation(sess.pending)
         try:
             with db.session() as conn:
                 conn.execute(
                     """
-                    INSERT INTO agent_threads(id, title, title_custom, scope_profiles, messages_json, ui_events_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO agent_threads(id, title, title_custom, scope_profiles, messages_json, ui_events_json, pending_confirm_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                       title = CASE WHEN agent_threads.title_custom = 1 THEN agent_threads.title ELSE excluded.title END,
                       title_custom = MAX(agent_threads.title_custom, excluded.title_custom),
                       scope_profiles = excluded.scope_profiles,
                       messages_json = excluded.messages_json,
                       ui_events_json = excluded.ui_events_json,
+                      pending_confirm_json = excluded.pending_confirm_json,
                       updated_at = excluded.updated_at
                     """,
                     (
@@ -238,6 +327,7 @@ class _AgentSessionMixin:
                         json.dumps(sess.pinned_profile_ids, ensure_ascii=False),
                         json.dumps(trimmed_msgs, ensure_ascii=False),
                         json.dumps(slim_ui, ensure_ascii=False),
+                        pending_json,
                         sess.created_at,
                         ts,
                     ),
@@ -337,6 +427,7 @@ class _AgentSessionMixin:
                     sess.messages = _sanitize_tool_call_history(sess.messages[:cut])
             else:
                 turns_to_drop = 0
+                sess.messages = _sanitize_tool_call_history(sess.messages)
 
             remaining = len([
                 ev for ev in sess.ui_events
@@ -498,7 +589,8 @@ class _AgentSessionMixin:
                 sess.pinned_profile_ids = pins
                 sess.touched_profile_ids.update(sess.pinned_profile_ids)
 
-            if sess.pending is not None:
+            had_pending = sess.pending is not None
+            if had_pending:
                 for tc in sess.pending.remaining_calls:
                     sess.messages.append(
                         {
@@ -510,6 +602,8 @@ class _AgentSessionMixin:
                 sess.pending = None
 
             sess.messages = _sanitize_tool_call_history(sess.messages)
+            if had_pending:
+                self._persist_session(sess)
 
             # DeepSeek thinking with tools can require reasoning from all preceding turns.
             # Scoped Chat state is reattached only for the same endpoint and model.
@@ -542,8 +636,8 @@ class _AgentSessionMixin:
                 SETTING_INPUT_MODE: "auto",
                 "agent_local_only": False,
             })
-            eff_mode = mode if mode in AGENT_MODES else settings[SETTING_MODE]
-            if eff_mode not in AGENT_MODES:
+            eff_mode = mode if mode in AGENT_RUN_MODES else settings[SETTING_MODE]
+            if eff_mode not in AGENT_RUN_MODES:
                 eff_mode = "confirm_account"
             raw_in_mode = (input_mode or "").strip().lower()
             eff_input_mode = raw_in_mode if raw_in_mode in AGENT_INPUT_MODES else str(settings[SETTING_INPUT_MODE] or "auto")
@@ -681,7 +775,7 @@ class _AgentSessionMixin:
                 yield _sse({"type": "done"})
                 return
 
-            eff_mode = mode_override if mode_override in AGENT_MODES else pending.mode
+            eff_mode = mode_override if mode_override in AGENT_RUN_MODES else pending.mode
             eff_model = pending.model
             resolved_cfm = resolve_model_target(eff_model)
             local_only = bool(db.get_setting("agent_local_only", False)) or os.environ.get("MOLTSKIN_AGENT_LOCAL_ONLY", "").strip() == "1"
@@ -902,25 +996,36 @@ class _AgentSessionMixin:
                 approved_cids: set[str] = set()
                 trusted_after = sess.approved_profiles_in_turn | sess.approved_profiles_in_session
                 allowed_gates = (None, "account", "publish") if pending.confirm_kind == "publish" else (None, "account")
-                for i, tc in enumerate(calls_to_run):
-                    cid = str(tc.get("id") or f"call_{i}")
-                    fn = tc.get("function") or {}
-                    t_name = str(fn.get("name") or "")
-                    try:
-                        raw_a = fn.get("arguments") or "{}"
-                        t_args = json.loads(raw_a) if isinstance(raw_a, str) else dict(raw_a)
-                        if not isinstance(t_args, dict):
-                            t_args = {}
-                    except Exception:  # noqa: BLE001
-                        t_args = {}
-                    # Never auto-approve interactive picker / takeover gates!
-                    if t_name in ("ask_account_choice", "request_human_takeover"):
-                        break
-                    gate = _needs_confirmation(eff_mode, t_name, t_args, trusted_after)
-                    if i == 0 or gate in allowed_gates:
-                        approved_cids.add(cid)
-                    else:
-                        break
+                with bind_active_tool_context(
+                    session_id=sess.session_id,
+                    active_target_by_profile=sess.active_target_by_profile,
+                    is_cloud_llm=is_cloud_cfm,
+                ):
+                    for i, tc in enumerate(calls_to_run):
+                        cid = str(tc.get("id") or f"call_{i}")
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        t_args, parse_err = parse_tool_args_object(fn.get("arguments") or "{}")
+                        if parse_err:
+                            if i == 0:
+                                approved_cids.add(cid)
+                            break
+                        if "profile_id" in t_args and isinstance(t_args.get("profile_id"), (str, int)):
+                            resolved_pid = resolve_profile_ref(
+                                t_args.get("profile_id"),
+                                pinned_profile_ids=sess.pinned_profile_ids,
+                                allow_pinned_fallback=True,
+                            )
+                            if resolved_pid:
+                                t_args["profile_id"] = resolved_pid
+                        # Never auto-approve interactive picker / takeover gates!
+                        if t_name in ("ask_account_choice", "request_human_takeover"):
+                            break
+                        gate = _needs_confirmation(eff_mode, t_name, t_args, trusted_after)
+                        if i == 0 or gate in allowed_gates:
+                            approved_cids.add(cid)
+                        else:
+                            break
 
                 yield _sse({
                     "type": "confirm_resolved",

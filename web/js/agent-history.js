@@ -396,13 +396,15 @@ async function loadSavedAgentThread(threadId) {
     renderPinnedWindowChips();
     const timeline = $("agentTimeline");
     timeline.replaceChildren();
-    $("agentWelcome").hidden = Boolean(data.ui_events?.length);
+    $("agentWelcome").hidden = Boolean(data.ui_events?.length || data.pending_confirm);
     let curBot = null;
+    let lastBot = null;
     let curBotModel = "";
     let curBotTs = "";
     const finalizeReplayedBot = () => {
       if (curBot) {
         attachAgentBotMeta(curBot, { model: curBotModel, ts: curBotTs });
+        lastBot = curBot;
       }
       curBot = null;
       curBotModel = "";
@@ -411,6 +413,7 @@ async function loadSavedAgentThread(threadId) {
     for (const ev of data.ui_events || []) {
       if (ev.type === "user") {
         finalizeReplayedBot();
+        lastBot = null;
         const uTurn = buildAgentUserTurnEl({
           text: ev.text || "",
           pinned: Array.isArray(ev.pinned) ? ev.pinned : [],
@@ -457,6 +460,30 @@ async function loadSavedAgentThread(threadId) {
       }
     }
     finalizeReplayedBot();
+    if (data.pending_confirm && data.pending_confirm.confirm_id && typeof buildInteractiveConfirmCard === "function") {
+      const pEv = data.pending_confirm;
+      const gateProfs = Array.isArray(pEv.profiles) && pEv.profiles.length ? pEv.profiles : (pEv.profile ? [pEv.profile] : []);
+      if (pEv.confirm_kind === "takeover") {
+        agentState.pausedForTakeoverPid = gateProfs[0]?.id || "";
+        agentState.awaitingConfirmPids.clear();
+      } else {
+        agentState.awaitingConfirmPids = new Set(gateProfs.map((p) => p?.id).filter(Boolean));
+      }
+      for (const gp of gateProfs) {
+        if (gp?.id && gp.status === "running" && !agentState.windowFrames.has(gp.id) && typeof upsertMonitorFrame === "function") {
+          upsertMonitorFrame(gp, "");
+        }
+      }
+      if (typeof syncAgentMonitorChrome === "function") syncAgentMonitorChrome();
+      let hostBot = lastBot;
+      if (!hostBot) {
+        hostBot = document.createElement("div");
+        hostBot.className = "agent-msg-bot";
+        hostBot._rawMarkdown = "";
+        timeline.appendChild(hostBot);
+      }
+      hostBot.appendChild(buildInteractiveConfirmCard(pEv, hostBot));
+    }
     syncAgentModeUI();
     scrollAgentBottom();
   } catch (err) {

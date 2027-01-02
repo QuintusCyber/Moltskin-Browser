@@ -677,7 +677,25 @@ def get_agent_thread(thread_id: str) -> dict[str, Any] | None:
         return None
     ui_events = _json_list(row["ui_events_json"])
     summary = _summarize_thread_row(row, ui_events=ui_events)
-    return {
+    pending_ev: dict[str, Any] | None = None
+    try:
+        from . import agent as side_agent
+        from .agent_session import deserialize_pending_confirmation, pending_confirmation_to_ui_event
+
+        live_sess = None
+        orch = getattr(side_agent, "orchestrator", None)
+        if orch is not None:
+            with orch._lock:
+                live_sess = orch._sessions.get(thread_id)
+        if live_sess is not None:
+            pending_ev = pending_confirmation_to_ui_event(live_sess.pending)
+        elif "pending_confirm_json" in row.keys() and row["pending_confirm_json"]:
+            pending_ev = pending_confirmation_to_ui_event(
+                deserialize_pending_confirmation(row["pending_confirm_json"])
+            )
+    except Exception:  # noqa: BLE001
+        pending_ev = None
+    out: dict[str, Any] = {
         "id": row["id"],
         "title": summary["title"] if summary else (row["title"] or "新对话"),
         "title_custom": bool(row["title_custom"]) if "title_custom" in row.keys() else False,
@@ -687,6 +705,9 @@ def get_agent_thread(thread_id: str) -> dict[str, Any] | None:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+    if pending_ev is not None:
+        out["pending_confirm"] = pending_ev
+    return out
 
 
 def update_agent_thread(
